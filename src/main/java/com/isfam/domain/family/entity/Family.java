@@ -1,8 +1,11 @@
 package com.isfam.domain.family.entity;
 
 import com.isfam.common.entity.BaseTimeEntity;
+import com.isfam.domain.membership.entity.PlanTier;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
@@ -26,9 +29,13 @@ import java.time.Instant;
  * <p>따라서 <b>모든 조회에 {@code deletedAt IS NULL} 이 붙어야 합니다.</b>
  * 빠뜨리면 삭제된 공간이 GET /family 에 다시 나타납니다.
  *
- * <p>Phase 4 에서 초대 코드 3종({@code invite_code}, {@code invite_code_expires_at},
- * {@code invite_code_rotated_at})을 매핑했습니다. 전부 nullable 이라
- * {@code ddl-auto=update} 가 컬럼을 붙입니다.
+ * <p><b>멤버십 기능명세 261212 — 모든 사용자는 항상 공간 하나에 속합니다.</b>
+ * 가입할 때 서버가 FREE 공간을 만들고({@link #createDefault}), 공간을 잃으면 그 자리에서 다시 만듭니다.
+ * 앱이 공간을 만드는 경로(POST /family)는 없어졌습니다. 유료로 바꿔도 새 공간을 만들지 않고
+ * 이 행의 {@link #planTier} 만 바꿉니다.
+ *
+ * <p><b>정원은 {@link #planTier} 로 계산합니다.</b> {@code max_members} 컬럼은 NOT NULL 이라
+ * 매핑만 남겨 두었고 읽지 않습니다 — {@code PlanProperties.maxMembers(planTier)} 를 쓰세요.
  */
 @Getter
 @Entity
@@ -36,8 +43,41 @@ import java.time.Instant;
 @NoArgsConstructor(access = AccessLevel.PROTECTED)
 public class Family extends BaseTimeEntity {
 
-    /** FAMILY_006 판정 기준. 실제 검사는 초대 수락에서 합니다 */
-    public static final int DEFAULT_MAX_MEMBERS = 8;
+    /**
+     * <b>더 이상 정원 판정에 쓰지 않습니다</b>(명세 1-3 구현 규칙). {@code max_members} 컬럼이
+     * NOT NULL 이라 INSERT 할 때 채우는 용도로만 남겼습니다.
+     */
+    @Deprecated
+    public static final int LEGACY_MAX_MEMBERS = 8;
+
+    /** 앱 입력 상한과 같습니다(명세 2-2). 닉네임이 길면 잘립니다 */
+    public static final int DEFAULT_NAME_MAX_LENGTH = 20;
+
+    /**
+     * 이 공간이 왜 생겼는가 (명세 2-4).
+     *
+     * <p>{@link #LEFT_FREE} 가 핵심입니다 — FREE 공간에서 빠져나와 받은 공간이 한 주기에 두 번째면
+     * 분석 횟수를 0회로 줍니다. 10회를 다 쓴 FREE 공간에서 나가 새 공간으로 10회를 다시 받는 걸 막습니다.
+     * 나머지 값은 그 판정에 쓰이지 않지만, 공간이 어떻게 생겼는지 추적할 수 있게 남깁니다.
+     *
+     * <p>DB CHECK 는 {@code db/membership-1.sql} 의 {@code ck_families_created_reason} 입니다.
+     */
+    public enum CreatedReason {
+        /** 회원가입 */
+        SIGNUP,
+        /** 유료(잠금 포함) 공간에서 나가거나 강퇴됨 */
+        LEFT_PAID,
+        /** FREE 공간에서 나가거나 강퇴됨 — 주기당 1번만 10회 */
+        LEFT_FREE,
+        /** 다운그레이드로 내보내짐 (8단계) */
+        REMOVED_BY_DOWNGRADE,
+        /** owner 가 유료 공간을 삭제함 */
+        PAID_SPACE_DELETED,
+        /** 잠금 6개월 자동 정리 (7단계) */
+        CLEANUP,
+        /** 멤버십 이전에 POST /family 로 만든 공간 (마이그레이션이 채움) */
+        LEGACY
+    }
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -46,11 +86,37 @@ public class Family extends BaseTimeEntity {
     @Column(nullable = false, length = 50)
     private String name;
 
+    /**
+     * 공간을 만든 사람 = owner. <b>위임이 없으므로 바뀌지 않습니다</b>(명세 2-1).
+     * FREE 공간의 분석 횟수 기준일(가입일)을 이 사람에게서 가져옵니다(명세 5-3).
+     */
     @Column(name = "created_by_user_id", nullable = false)
     private Long createdByUserId;
 
+    /** 읽지 않습니다 — {@link #LEGACY_MAX_MEMBERS} 참고 */
+    @Deprecated
     @Column(name = "max_members", nullable = false)
     private int maxMembers;
+
+    /**
+     * 현재 적용 중인 플랜. 잠금 중에도 <b>마지막 유료 플랜을 그대로 둡니다</b>(명세 7-1) —
+     * FREE 로 바꾸면 초대 수락에서 "유료 공간"으로 판정되지 않습니다.
+     */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "plan_tier", nullable = false, length = 10)
+    private PlanTier planTier;
+
+    /**
+     * 잠금 시작 시각. null 이면 잠금 아님. 7단계(결제 보류·만료)에서 채웁니다.
+     * 잠긴 공간은 분석·초대·위험 공유·우리 집 암호가 막힙니다(PLAN_003).
+     */
+    @Column(name = "locked_at")
+    private Instant lockedAt;
+
+    /** nullable — 마이그레이션 전 행 대비. 새로 만드는 공간은 항상 채웁니다 */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "created_reason", length = 30)
+    private CreatedReason createdReason;
 
     /**
      * 공간당 1개. null 이면 초대 비활성입니다.
@@ -76,18 +142,54 @@ public class Family extends BaseTimeEntity {
     @Column(name = "deleted_at")
     private Instant deletedAt;
 
-    private Family(String name, Long createdByUserId) {
+    @SuppressWarnings("deprecation")
+    private Family(String name, Long createdByUserId, CreatedReason createdReason) {
         this.name = name;
         this.createdByUserId = createdByUserId;
-        this.maxMembers = DEFAULT_MAX_MEMBERS;
+        this.maxMembers = LEGACY_MAX_MEMBERS;
+        this.planTier = PlanTier.FREE;
+        this.createdReason = createdReason;
     }
 
-    public static Family create(String name, Long createdByUserId) {
-        return new Family(name, createdByUserId);
+    /**
+     * FREE 기본 공간. <b>서버만 부릅니다</b>({@code FreeSpaceProvisioner}).
+     * 별도 타입 없이 families 한 행이고 플랜이 FREE 일 뿐입니다(명세 2-2).
+     */
+    public static Family createDefault(String name, Long ownerUserId, CreatedReason reason) {
+        return new Family(name, ownerUserId, reason);
+    }
+
+    /** 닉네임 기반 기본 이름. 형식은 앱과 협의 중이라 한 곳에 모아 둡니다 */
+    public static String defaultNameOf(String displayName) {
+        String base = (displayName == null || displayName.isBlank() ? "우리" : displayName.trim()) + "의 가족";
+        return base.length() <= DEFAULT_NAME_MAX_LENGTH ? base : base.substring(0, DEFAULT_NAME_MAX_LENGTH);
     }
 
     public void rename(String name) {
         this.name = name;
+    }
+
+    // ── 플랜 ────────────────────────────────────────────────
+
+    /**
+     * 플랜 변경. 새 공간을 만들지 않고 이 행만 바꿉니다(명세 2-1).
+     * 멤버·별명·암호·초대 코드는 그대로입니다.
+     */
+    public void changePlan(PlanTier planTier) {
+        this.planTier = planTier;
+    }
+
+    public boolean isFree() {
+        return planTier == PlanTier.FREE;
+    }
+
+    /** 잠금 공간도 유료로 봅니다 — 초대 수락의 "유료 공간" 판정(명세 2-5, 7-1) */
+    public boolean isPaid() {
+        return planTier.isPaid();
+    }
+
+    public boolean isLocked() {
+        return lockedAt != null;
     }
 
     // ── 초대 코드 ───────────────────────────────────────────
@@ -133,7 +235,7 @@ public class Family extends BaseTimeEntity {
 
     /**
      * 공간 삭제. 호출 전에 <b>본인 외 active 멤버가 0명</b>인지 확인돼 있어야 합니다(FAMILY_007).
-     * owner 멤버십을 removed 로 바꾸는 건 호출부의 몫입니다.
+     * owner 멤버십을 removed 로 바꾸는 건 호출부의 몫입니다 — {@code FamilySpaceCloser} 가 함께 처리합니다.
      *
      * <p>초대 코드도 함께 죽입니다. 안 죽이면 삭제된 공간의 링크로 들어온 사람이
      * {@code deletedAt IS NULL} 조건에 걸려 404 를 받는데, 앱 문구는 "만료된 초대"라

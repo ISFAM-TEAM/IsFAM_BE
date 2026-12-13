@@ -7,6 +7,7 @@ import org.springframework.data.jpa.repository.Lock;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import java.time.Instant;
 import java.util.Optional;
 
 /**
@@ -16,6 +17,16 @@ import java.util.Optional;
 public interface FamilyRepository extends JpaRepository<Family, Long> {
 
     Optional<Family> findByIdAndDeletedAtIsNull(Long id);
+
+    /**
+     * 초대 수락에서 <b>내가 지금 속한 공간</b>을 잠급니다(멤버십 261212, 2-5).
+     *
+     * <p>내 FREE 공간을 정리하거나 그 공간에서 빠지는 동안, 다른 요청이 같은 공간에 끼어들지 않게 합니다.
+     * 잠금 순서는 항상 "대상 공간 → 내 공간"입니다.
+     */
+    @Lock(LockModeType.PESSIMISTIC_WRITE)
+    @Query("select f from Family f where f.id = :id and f.deletedAt is null")
+    Optional<Family> findAliveByIdForUpdate(@Param("id") Long id);
 
     /**
      * 초대 코드 발급 시 중복 확인용.
@@ -32,8 +43,8 @@ public interface FamilyRepository extends JpaRepository<Family, Long> {
     /**
      * POST /invitations/{code}/accept 전용.
      *
-     * <p>행 잠금을 거는 이유는 <b>FAMILY_006(정원 8명)</b> 때문입니다. 카운트와 insert 사이가
-     * 열려 있으면 8명째 자리를 두 명이 동시에 통과해 9명이 됩니다. 1인 1공간(FAMILY_004)은
+     * <p>행 잠금을 거는 이유는 <b>FAMILY_006(정원)</b> 때문입니다. 카운트와 insert 사이가
+     * 열려 있으면 마지막 자리를 두 명이 동시에 통과해 정원을 넘습니다. 1인 1공간(FAMILY_004)은
      * 부분 유니크 인덱스가 막아주지만 정원은 막아주는 제약이 없어서 잠금이 유일한 방어입니다.
      *
      * <p>잠금 단위가 공간 하나라 같은 가족의 동시 수락만 직렬화됩니다.
@@ -41,4 +52,13 @@ public interface FamilyRepository extends JpaRepository<Family, Long> {
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select f from Family f where f.inviteCode = :inviteCode and f.deletedAt is null")
     Optional<Family> findByInviteCodeForUpdate(@Param("inviteCode") String inviteCode);
+
+    /**
+     * 이번 주기에 "FREE 공간에서 빠져나와" 받은 공간이 이미 있는지 (명세 2-4).
+     *
+     * <p><b>{@code deletedAt} 조건이 없습니다.</b> 그 공간이 이미 정리됐어도(초대 수락으로 합류했다가
+     * 다시 나온 경우) 이번 주기에 한 번 받았다는 사실은 남아야 합니다.
+     */
+    long countByCreatedByUserIdAndCreatedReasonAndCreatedAtGreaterThanEqual(
+            Long createdByUserId, Family.CreatedReason createdReason, Instant since);
 }

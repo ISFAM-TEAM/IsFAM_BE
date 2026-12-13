@@ -11,7 +11,6 @@ import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
-import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -24,7 +23,8 @@ import org.springframework.web.bind.annotation.RestController;
  * <p>전부 인증이 필요합니다. owner 권한(FAMILY_003)은 DB 를 봐야 판단되므로
  * SecurityConfig 가 아니라 FamilyService 에서 검사합니다.
  *
- * <p>초대 관련 엔드포인트({@code /family/invite-code})는 Phase 4 에서 별도 컨트롤러로 붙습니다.
+ * <p><b>POST /family 는 없앴습니다</b>(멤버십 261212, 명세 2-9). 모든 사용자가 가입할 때 FREE 공간을
+ * 받으므로 만들 일이 없습니다. 앱의 "가족 공간 만들기"는 PUT /family(이름 변경) + 업그레이드입니다.
  */
 @Tag(name = "family", description = "가족 공간 · 구성원")
 @RestController
@@ -34,16 +34,7 @@ public class FamilyController {
 
     private final FamilyService familyService;
 
-    /** 누구나 만들 수 있고, 생성자가 owner 가 됩니다 */
-    @Operation(summary = "가족 공간 생성")
-    @PostMapping
-    @ResponseStatus(HttpStatus.CREATED)
-    public FamilyDto.FamilyResponse create(@CurrentUser Long userId,
-                                           @Valid @RequestBody FamilyDto.CreateRequest request) {
-        return familyService.create(userId, request.name());
-    }
-
-    /** 404 FAMILY_002 면 앱이 "공간 만들기 / 초대 코드 입력" 화면으로 분기합니다 */
+    /** 항상 200. 플랜 요약(plan_tier · max_members · locked)이 함께 옵니다 */
     @Operation(summary = "내 공간 + 가족 목록")
     @GetMapping
     public FamilyDto.FamilyResponse getMyFamily(@CurrentUser Long userId) {
@@ -58,7 +49,11 @@ public class FamilyController {
         return familyService.rename(userId, request.name());
     }
 
-    /** owner 전용. 본인 외 active 멤버가 남아 있으면 409 FAMILY_007 */
+    /**
+     * owner 전용. 본인 외 active 멤버가 남아 있으면 409 FAMILY_007.
+     * <b>FREE 공간은 409 PLAN_006</b> — 삭제할 수 없습니다.
+     * 유료 공간을 지우면 owner 에게 FREE 공간이 새로 생깁니다.
+     */
     @Operation(summary = "공간 삭제")
     @DeleteMapping
     @ResponseStatus(HttpStatus.NO_CONTENT)
@@ -70,6 +65,7 @@ public class FamilyController {
      * 나가기(본인 지정) / 내보내기(owner 가 타인 지정).
      *
      * <p>owner 는 개별 탈퇴가 안 됩니다(409 FAMILY_005) — 전원 내보낸 뒤 DELETE /family 입니다.
+     * 나간·내보내진 사람에게는 FREE 공간이 새로 생깁니다.
      */
     @Operation(summary = "나가기/내보내기")
     @DeleteMapping("/members/{userId}")

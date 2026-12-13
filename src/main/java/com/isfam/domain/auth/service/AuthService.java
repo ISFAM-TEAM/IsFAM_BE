@@ -8,6 +8,8 @@ import com.isfam.domain.auth.repository.RefreshTokenRepository;
 import com.isfam.domain.auth.repository.UserAgreementRepository;
 import com.isfam.domain.auth.repository.UserRepository;
 import com.isfam.domain.device.repository.UserSettingsRepository;
+import com.isfam.domain.family.entity.Family;
+import com.isfam.domain.family.service.FreeSpaceProvisioner;
 import com.isfam.common.error.BusinessException;
 import com.isfam.common.error.ErrorCode;
 import com.isfam.common.security.JwtTokenProvider;
@@ -45,6 +47,7 @@ public class AuthService {
     private final UserAgreementRepository userAgreementRepository;
     private final RefreshTokenRepository refreshTokenRepository;
     private final UserSettingsRepository userSettingsRepository;
+    private final FreeSpaceProvisioner freeSpaceProvisioner;
     private final PhoneVerificationService phoneVerificationService;
     private final JwtTokenProvider jwtTokenProvider;
     private final PasswordEncoder passwordEncoder;
@@ -67,6 +70,9 @@ public class AuthService {
      * <p><b>설정 기본값 행도 여기서 만듭니다</b> (알림 설정 세분화). 같은 트랜잭션이라 가입이
      * 롤백되면 설정 행도 남지 않습니다. 기본값은 설정 화면 기본 상태와 같습니다 — 자동분석 ON,
      * 위험·확인필요 ON, 안전 OFF, 가족 소식 ON. 마케팅은 여기가 아니라 동의 이력(MARKETING)을 따릅니다.
+     *
+     * <p><b>FREE 기본 공간도 여기서 만듭니다</b> (멤버십 261212, 명세 2-2). 앱이 POST /family 를 부르는
+     * 방식은 앱을 중간에 끄거나 구버전이면 공간이 안 생겨서 쓰지 않습니다.
      */
     @Transactional
     public AuthDto.TokenResponse signup(AuthDto.SignupRequest request) {
@@ -103,6 +109,10 @@ public class AuthService {
         saveAgreements(user.getId(), request, now);
         userSettingsRepository.insertDefaultsIfAbsent(user.getId(), now);
 
+        // FREE 기본 공간 (멤버십 261212, 명세 2-2). 동의 저장 "후에" 만듭니다 — owner 의 음성 공유를
+        // 가입 동의로 켜려면 동의 행이 먼저 있어야 합니다. 같은 트랜잭션이라 가입이 롤백되면 공간도 남지 않습니다.
+        freeSpaceProvisioner.provision(user.getId(), Family.CreatedReason.SIGNUP, now);
+
         AuthDto.TokenResponse tokens = issueTokens(user.getId());
         return AuthDto.TokenResponse.of(user.getId(), user.getDisplayName(),
                 tokens.accessToken(), tokens.refreshToken());
@@ -121,8 +131,8 @@ public class AuthService {
      *
      * <p>VOICE_SHARING · PHONE_SHARING 은 제3자 제공 동의라 이 행이 판정 근거가 됩니다.
      * <ul>
-     *   <li>VOICE_SHARING — 공간을 만들거나 초대를 수락할 때 이 행으로 목소리 공유를 켭니다
-     *       (FamilyService.create · InvitationService.accept)</li>
+     *   <li>VOICE_SHARING — 공간이 생기거나 초대를 수락할 때 이 행으로 목소리 공유를 켭니다
+     *       (FreeSpaceProvisioner.provision · InvitationService.accept)</li>
      *   <li>PHONE_SHARING — GET /family 가 이 행으로 번호 노출 여부를 판정합니다</li>
      * </ul>
      */

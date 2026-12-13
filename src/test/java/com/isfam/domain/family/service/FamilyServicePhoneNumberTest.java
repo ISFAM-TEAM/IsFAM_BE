@@ -9,8 +9,9 @@ import com.isfam.domain.family.entity.Family;
 import com.isfam.domain.family.entity.FamilyMembership;
 import com.isfam.domain.family.repository.FamilyMemberAliasRepository;
 import com.isfam.domain.family.repository.FamilyMembershipRepository;
-import com.isfam.domain.family.repository.FamilyPassphraseRepository;
 import com.isfam.domain.family.repository.FamilyRepository;
+import com.isfam.domain.membership.config.PlanProperties;
+import com.isfam.domain.membership.entity.PlanTier;
 import com.isfam.domain.notification.service.NotificationService;
 import com.isfam.domain.voice.repository.VoiceprintRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -38,6 +39,8 @@ import static org.mockito.Mockito.verify;
  *
  * <p>번호는 <b>가족과 전화번호 공유(PHONE_SHARING)에 동의한 멤버만</b> 실립니다.
  * 동의 확인 없이 실으면 동의 없는 제3자 제공이 되므로 이 조건을 테스트로 고정합니다.
+ *
+ * <p>멤버십 261212 — 응답에 플랜 요약(plan_tier · max_members · locked)이 함께 옵니다.
  */
 @ExtendWith(MockitoExtension.class)
 class FamilyServicePhoneNumberTest {
@@ -51,20 +54,23 @@ class FamilyServicePhoneNumberTest {
     @Mock FamilyRepository familyRepository;
     @Mock FamilyMembershipRepository membershipRepository;
     @Mock FamilyMemberAliasRepository aliasRepository;
-    @Mock FamilyPassphraseRepository passphraseRepository;
     @Mock UserRepository userRepository;
     @Mock UserAgreementRepository userAgreementRepository;
     @Mock VoiceprintRepository voiceprintRepository;
     @Mock NotificationService notificationService;
     @Mock ApplicationEventPublisher eventPublisher;
+    @Mock FamilySpaceCloser spaceCloser;
+    @Mock FreeSpaceProvisioner freeSpaceProvisioner;
 
     private FamilyService service;
 
     @BeforeEach
     void setUp() {
         service = new FamilyService(familyRepository, membershipRepository, aliasRepository,
-                passphraseRepository, userRepository, userAgreementRepository, voiceprintRepository,
-                notificationService, eventPublisher, Clock.fixed(NOW, ZoneOffset.UTC));
+                userRepository, userAgreementRepository, voiceprintRepository,
+                notificationService, eventPublisher,
+                spaceCloser, freeSpaceProvisioner, new PlanProperties(null, null, null, null),
+                Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
     @Test
@@ -76,8 +82,10 @@ class FamilyServicePhoneNumberTest {
 
         given(membershipRepository.findByUserIdAndStatus(ME, FamilyMembership.Status.ACTIVE))
                 .willReturn(Optional.of(mine));
+        // stub 을 다 만든 mock 을 넘깁니다 — given(...) 안에서 family() 를 부르면 stub 이 중첩됩니다
+        Family family = family();
         given(familyRepository.findByIdAndDeletedAtIsNull(FAMILY_ID))
-                .willReturn(Optional.of(family()));
+                .willReturn(Optional.of(family));
         given(membershipRepository.findByFamilyIdAndStatusOrderByJoinedAtAsc(
                 FAMILY_ID, FamilyMembership.Status.ACTIVE))
                 .willReturn(List.of(mine, agreed, notAgreed));
@@ -109,6 +117,11 @@ class FamilyServicePhoneNumberTest {
 
         // 동의하지 않은 사람의 번호는 꺼내지도 않습니다
         verify(notAgreedUser, never()).getPhoneNumber();
+
+        // 플랜 요약 (멤버십 261212)
+        assertThat(response.planTier()).isEqualTo(PlanTier.FAMILY);
+        assertThat(response.maxMembers()).isEqualTo(4);
+        assertThat(response.locked()).isFalse();
     }
 
     // ── 내부 ──────────────────────────────────────────────
@@ -118,6 +131,7 @@ class FamilyServicePhoneNumberTest {
         given(family.getId()).willReturn(FAMILY_ID);
         given(family.getName()).willReturn("우리 가족");
         given(family.getCreatedAt()).willReturn(NOW);
+        given(family.getPlanTier()).willReturn(PlanTier.FAMILY);
         return family;
     }
 
