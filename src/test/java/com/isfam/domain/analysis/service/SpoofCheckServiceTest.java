@@ -8,6 +8,7 @@ import com.isfam.domain.analysis.repository.CallEventRepository;
 import com.isfam.domain.analysis.repository.SpoofCheckRepository;
 import com.isfam.domain.device.entity.Device;
 import com.isfam.domain.device.repository.DeviceRepository;
+import com.isfam.domain.membership.service.AnalysisQuotaService;
 import com.isfam.infra.analysis.AntiSpoofingClient;
 import com.isfam.infra.analysis.AudioTempStorage;
 import org.junit.jupiter.api.BeforeEach;
@@ -28,6 +29,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -36,6 +38,7 @@ import static org.mockito.Mockito.verify;
 /**
  * 260926 — 수집 상한 6초와 분석 서버 실패 기록(P-20 재개).
  * 알림 설정 세분화 5단계 — 자동 분석이 꺼져 있으면 판정 거부.
+ * 멤버십 261212 — 분석 횟수를 다 썼으면 음성을 받지 않음.
  *
  * <p>공통 불변식: <b>음성이 tmpfs 에 들어온 요청은 결과가 무엇이든 row 1건 + purged_at</b>.
  */
@@ -57,6 +60,7 @@ class SpoofCheckServiceTest {
     @Mock AntiSpoofingClient antiSpoofingClient;
     @Mock AudioTempStorage audioTempStorage;
     @Mock AutoAnalysisGuard autoAnalysisGuard;
+    @Mock AnalysisQuotaService quotaService;
 
     private SpoofCheckService service;
 
@@ -67,15 +71,17 @@ class SpoofCheckServiceTest {
     void setUp() {
         service = new SpoofCheckService(spoofCheckRepository, callEventRepository,
                 deviceRepository, antiSpoofingClient, audioTempStorage, autoAnalysisGuard,
-                Clock.fixed(NOW, ZoneOffset.UTC));
+                quotaService, Clock.fixed(NOW, ZoneOffset.UTC));
 
         CallEvent callEvent = mock(CallEvent.class);
-        given(callEvent.getId()).willReturn(CALL_EVENT_ID);
+        // lenient — 횟수 소진 테스트는 이 값을 쓰기 전에 끝납니다
+        lenient().when(callEvent.getId()).thenReturn(CALL_EVENT_ID);
         given(deviceRepository.findByIdAndUserId(DEVICE_ID, USER_ID))
                 .willReturn(Optional.of(mock(Device.class)));
         given(callEventRepository.findByIdAndUserId(CALL_EVENT_ID, USER_ID))
                 .willReturn(Optional.of(callEvent));
-        given(audioTempStorage.purge(any())).willReturn(PURGED_AT);
+        // lenient — 횟수 소진 테스트는 수신 전에 끝나 파기를 부르지 않습니다
+        lenient().when(audioTempStorage.purge(any())).thenReturn(PURGED_AT);
         // lenient — 자동 분석 꺼짐 테스트가 이 스텁을 덮어씁니다
         lenient().when(autoAnalysisGuard.isEnabled(USER_ID)).thenReturn(true);
         // lenient — 저장 실패 테스트가 이 스텁을 덮어씁니다
@@ -105,6 +111,8 @@ class SpoofCheckServiceTest {
         assertThat(saved.getSpoofScore()).isNull();
         assertThat(saved.getRemotePurged()).isNull();
         assertThat(saved.getTraceId()).isNotBlank();
+        // 실패는 횟수에 세지 않습니다(명세 5-2)
+        verify(quotaService, never()).consume(any(), any(), any());
     }
 
     @Test
@@ -146,6 +154,8 @@ class SpoofCheckServiceTest {
         SpoofCheck saved = captureSaved();
         assertThat(saved.getRejectedReason()).isEqualTo(SpoofCheck.RejectedReason.DURATION_EXCEEDED);
         assertThat(saved.getPurgedAt()).isEqualTo(PURGED_AT);
+        // 거부는 횟수에 세지 않습니다(명세 5-2)
+        verify(quotaService, never()).consume(any(), any(), any());
     }
 
     /** 헤더를 조작해 짧아 보이게 해도 바이트 상한에서 걸립니다 */
@@ -183,6 +193,8 @@ class SpoofCheckServiceTest {
         verify(audioTempStorage, never()).probe(any());
         verify(antiSpoofingClient, never()).detect(any());
         verify(audioTempStorage).purge(any());
+        // 꺼진 경우는 횟수를 보지 않습니다 — 기존 거부 기록 경로를 그대로 탑니다
+        verify(quotaService, never()).requireAvailable(any());
 
         SpoofCheck saved = captureSaved();
         assertThat(saved.getAnalysisStatus()).isEqualTo(SpoofCheck.AnalysisStatus.REJECTED);
@@ -193,6 +205,21 @@ class SpoofCheckServiceTest {
         assertThat(saved.getAudioBytes()).isEqualTo((int) FIVE_SECONDS_BYTES);
         assertThat(saved.getSpoofScore()).isNull();
         assertThat(saved.getRemotePurged()).isNull();
+    }
+
+    // ── 분석 횟수 (멤버십 261212) ───────────────────────────
+
+    /** 다 썼으면 음성을 받지 않습니다 — 받지 않았으니 row 도 없습니다 */
+    @Test
+    void quotaExhaustedIsRejectedBeforeReceiving() {
+        doThrow(new BusinessException(ErrorCode.PLAN_002)).when(quotaService).requireAvailable(USER_ID);
+
+        assertThatThrownBy(this::call)
+                .isInstanceOf(BusinessException.class)
+                .extracting("errorCode").isEqualTo(ErrorCode.PLAN_002);
+
+        verify(audioTempStorage, never()).receive(any(), any());
+        verify(spoofCheckRepository, never()).save(any());
     }
 
     // ── 내부 ──────────────────────────────────────────────

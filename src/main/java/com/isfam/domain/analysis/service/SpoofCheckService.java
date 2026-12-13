@@ -9,6 +9,7 @@ import com.isfam.domain.analysis.entity.SpoofCheck;
 import com.isfam.domain.analysis.repository.CallEventRepository;
 import com.isfam.domain.analysis.repository.SpoofCheckRepository;
 import com.isfam.domain.device.repository.DeviceRepository;
+import com.isfam.domain.membership.service.AnalysisQuotaService;
 import com.isfam.infra.analysis.AntiSpoofingClient;
 import com.isfam.infra.analysis.AntiSpoofingResponse;
 import com.isfam.infra.analysis.AudioTempStorage;
@@ -45,7 +46,7 @@ import java.util.Locale;
  * <p><b>{@code @Transactional} 을 클래스·메서드에 걸지 않은 건 의도적입니다.</b>
  * FastAPI 왕복(수백 ms ~ 수 초)이 DB 트랜잭션 안에 들어가면 커넥션이 그 시간만큼
  * 점유됩니다. 여기서 필요한 쓰기는 마지막 INSERT 한 건뿐이라 {@code save()} 자체
- * 트랜잭션으로 충분합니다.
+ * 트랜잭션으로 충분합니다. 분석 횟수 차감({@link AnalysisQuotaService#consume})도 자체 트랜잭션입니다.
  *
  * <p><b>여기서 알람을 쏘지 않습니다.</b> 파기 실패는 로그로만 남기고, 알람은
  * {@code PurgeMonitor} 가 5분 주기로 DB 를 세어 보냅니다(P-21). 요청 경로에
@@ -62,6 +63,9 @@ import java.util.Locale;
  * <p><b>알림 설정 세분화 5단계 — 자동 분석이 꺼져 있으면 판정하지 않습니다.</b>
  * 음성은 이미 올라온 뒤라 다른 거부와 똑같이 파기하고 {@code AUTO_ANALYSIS_DISABLED} 로
  * 기록한 뒤 ANALYSIS_001(409)을 냅니다. 분석 서버로는 보내지 않습니다.
+ *
+ * <p><b>멤버십 261212 — 분석 횟수.</b> 음성을 받기 전에 남은 횟수를 보고(PLAN_002 · 잠금이면 PLAN_003),
+ * 판별이 성공한 뒤에 공간 사용량에 1회를 반영합니다. 거부·실패는 세지 않습니다(명세 5-2).
  */
 @Slf4j
 @Service
@@ -110,6 +114,7 @@ public class SpoofCheckService {
     private final AntiSpoofingClient antiSpoofingClient;
     private final AudioTempStorage audioTempStorage;
     private final AutoAnalysisGuard autoAnalysisGuard;
+    private final AnalysisQuotaService quotaService;
     private final Clock clock;
 
     /**
@@ -126,6 +131,10 @@ public class SpoofCheckService {
      * wav 가 아닌 요청은 원래대로 기록 없이 거절되고, 그걸 통과해 음성이 들어온 요청만
      * {@code AUTO_ANALYSIS_DISABLED} 거부 기록을 남깁니다 — 다른 거부 사유와 같은 자리입니다.
      *
+     * <p><b>분석 횟수도 수신 전에 봅니다</b> (멤버십 261212). 다 썼으면 음성을 받지 않고 PLAN_002 입니다.
+     * 그래서 이 거부는 spoof_checks 에 기록되지 않습니다(명세 9장 #5 미결 — 기록하기로 하면
+     * rejected_reason 에 값을 추가하고 public·retired CHECK 를 함께 바꿉니다).
+     *
      * @param clientIp 접속기록 항목. 컨트롤러가 프록시 헤더까지 고려해 뽑아 넘깁니다
      */
     public SpoofCheckDto.Response check(Long userId, Long deviceId, Long callEventId,
@@ -136,6 +145,12 @@ public class SpoofCheckService {
         requireWav(audioFile);
 
         boolean analysisDisabled = !autoAnalysisGuard.isEnabled(userId);
+
+        // 분석 횟수 · 잠금 (멤버십 261212, 명세 5-5). 음성을 받기 전에 봅니다.
+        // 자동 분석이 꺼진 경우는 기존대로 받아서 거부 기록을 남기므로 여기서 보지 않습니다.
+        if (!analysisDisabled) {
+            quotaService.requireAvailable(userId);
+        }
 
         Instant requestedAt = clock.instant();
 
@@ -248,6 +263,9 @@ public class SpoofCheckService {
 
         warnIfNotPurged(purgedAt, saved.getId(), callEventId);
 
+        // 판별 성공 1건 = 분석 1회 (멤버십 261212, 명세 5-2)
+        countUsage(userId, saved);
+
         log.debug("딥보이스 판정 — spoofCheckId={}, status={}, isSpoofed={}, segments={}",
                 saved.getId(), saved.getAnalysisStatus(), saved.isSpoofed(),
                 saved.getAnalyzedSegments());
@@ -259,6 +277,22 @@ public class SpoofCheckService {
 
     private boolean exceedsDuration(double seconds) {
         return seconds > MAX_DURATION_SECONDS;
+    }
+
+    /**
+     * 판별 성공 1건을 공간 사용량에 반영합니다 (멤버십 261212, 명세 5-2).
+     * 거부·실패는 여기까지 오지 않으므로 세지 않습니다. 같은 통화의 두 번째 성공은 서비스가 건너뜁니다.
+     *
+     * <p><b>실패해도 응답을 막지 않습니다.</b> 판별은 이미 끝났고, 앱이 결과를 받지 못하면 그 통화의 보호가
+     * 끊깁니다. 횟수 한 번이 덜 세지는 쪽이 낫습니다. 예외 메시지는 찍지 않습니다(P-24).
+     */
+    private void countUsage(Long userId, SpoofCheck saved) {
+        try {
+            quotaService.consume(userId, saved.getId(), saved.getCallEventId());
+        } catch (RuntimeException e) {
+            log.error("분석 횟수 반영 실패 — spoofCheckId={}, error={}",
+                    saved.getId(), e.getClass().getSimpleName());
+        }
     }
 
     /**
