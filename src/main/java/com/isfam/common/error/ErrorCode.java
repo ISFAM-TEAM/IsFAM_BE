@@ -38,6 +38,20 @@ public enum ErrorCode {
     FAMILY_007(HttpStatus.CONFLICT, "남아 있는 구성원이 있어 공간을 삭제할 수 없어요"),
     /** GET /family/passphrase — 아직 정하지 않음. 앱은 owner 면 설정 화면, member 면 "아직 없어요" */
     FAMILY_008(HttpStatus.NOT_FOUND, "아직 우리 집 암호가 없어요"),
+    /**
+     * 가족 공간에 속한 상태에서 탈퇴 (멤버십 261212, 명세 4-2). 혼자인 FREE 공간 owner 만 바로 탈퇴됩니다.
+     * 앱은 "가족 공간 나가기"로 안내합니다.
+     */
+    FAMILY_009(HttpStatus.CONFLICT, "가족 공간을 먼저 나가주세요"),
+
+    // ── 멤버십 (멤버십 기능명세 261212) ──
+    // PLAN_001(FREE 초대 차단) · PLAN_004(위임)는 결번입니다. PLAN_005·007·008·009 는 6단계(결제)에서 추가합니다.
+    /** 이번 주기 분석 횟수 소진. <b>재시도 금지</b> — 앱은 그 통화의 분석을 그만둡니다 */
+    PLAN_002(HttpStatus.CONFLICT, "이번 달 분석 횟수를 모두 사용했어요"),
+    /** 잠긴 공간(결제 보류·만료·환불)의 분석·초대. <b>재시도 금지</b> */
+    PLAN_003(HttpStatus.CONFLICT, "결제가 확인되지 않아 지금은 이용할 수 없어요"),
+    /** FREE 공간 DELETE /family — 지워도 바로 다시 생기고, 횟수 리셋 통로가 됩니다 */
+    PLAN_006(HttpStatus.CONFLICT, "무료 공간은 삭제할 수 없어요"),
 
     INVITE_001(HttpStatus.NOT_FOUND, "만료되었거나 존재하지 않는 초대예요"), // 만료·비활성이면 410
     INVITE_002(HttpStatus.CONFLICT, "이미 이 가족 공간의 구성원이에요"),
