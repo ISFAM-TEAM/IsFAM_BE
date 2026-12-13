@@ -216,14 +216,28 @@ public class InvitationService {
     public InvitationDto.AcceptResponse accept(Long userId, String rawCode) {
         Instant now = clock.instant();
 
-        // ── 1. 대상 공간 (정원 검사를 위해 잠급니다 — FamilyRepository 주석) ──
-        Family target = familyRepository
-                .findByInviteCodeForUpdate(InviteCodeGenerator.normalize(rawCode))
+        // ── 1. 대상 공간 · 내 공간을 id 오름차순으로 잠금 ──
+        // 정원 검사(대상)와 정리·이탈(내 공간) 동안 다른 요청이 끼어들지 못하게 둘 다 잠급니다.
+        // 순서를 id 로 고정하는 이유는 FamilyRepository.findAliveByIdForUpdate 주석 — 서로의 초대를
+        // 동시에 수락하면 반대 순서로 잠가 데드락이 납니다.
+        String code = InviteCodeGenerator.normalize(rawCode);
+        Long targetFamilyId = familyRepository.findAliveIdByInviteCode(code)
                 .orElseThrow(() -> new BusinessException(ErrorCode.INVITE_001));
+
+        FamilyMembership current = membershipRepository.findByUserIdAndStatus(userId, ACTIVE).orElse(null);
+        Long currentFamilyId = current == null ? null : current.getFamilyId();
+
+        LockedFamilies locked = lockInIdOrder(targetFamilyId, currentFamilyId);
+        Family target = locked.target();
+        Family currentFamily = locked.current();
+
+        // 잠그기 전에 코드가 회전·비활성화됐을 수 있습니다 — 잠근 뒤 값으로 다시 확인합니다
+        if (!code.equals(target.getInviteCode())) {
+            throw new BusinessException(ErrorCode.INVITE_001);
+        }
         requireActiveInviteCode(target, now);
 
         // 아래에서 영속성 컨텍스트가 비워질 수 있어(별명 벌크 삭제) 필요한 값은 먼저 꺼내 둡니다
-        Long targetFamilyId = target.getId();
         String targetFamilyName = target.getName();
         int targetCapacity = planProperties.maxMembers(target.getPlanTier());
 
@@ -241,10 +255,6 @@ public class InvitationService {
         }
 
         // ── 4. 내 현재 공간 ──────────────────────────────────
-        FamilyMembership current = membershipRepository.findByUserIdAndStatus(userId, ACTIVE).orElse(null);
-        // 내 공간도 잠급니다 — 정리·이탈하는 동안 다른 사람이 그 공간에 들어오지 못하게. 순서는 항상 대상 → 내 공간
-        Family currentFamily = current == null ? null
-                : familyRepository.findAliveByIdForUpdate(current.getFamilyId()).orElse(null);
         Departure departure = decideDeparture(current, currentFamily);
 
         // ── 5. 정원 ──────────────────────────────────────────
@@ -331,6 +341,41 @@ public class InvitationService {
     }
 
     // ── 내부 ────────────────────────────────────────────────
+
+    /** 잠근 대상 공간과 내 현재 공간. 내 공간이 없으면(방어 경로) current 는 null */
+    record LockedFamilies(Family target, Family current) {
+    }
+
+    /**
+     * 두 공간을 <b>id 오름차순</b>으로 잠급니다.
+     *
+     * <p>A 가 B 공간 초대를, B 가 A 공간 초대를 동시에 수락하면 각자 "대상 → 내 공간"으로 잠글 때 서로 반대
+     * 순서가 되어 PostgreSQL 이 한쪽을 데드락으로 끊습니다(사용자에게 500). 어느 요청이든 작은 id 부터
+     * 잠그면 두 번째 요청은 첫 번째가 끝날 때까지 기다리기만 합니다.
+     *
+     * <p>대상 공간이 그 사이 삭제됐으면 INVITE_001 입니다. 내 공간이 없으면 null 로 두고
+     * {@link #decideDeparture} 가 방어 경로로 처리합니다.
+     */
+    LockedFamilies lockInIdOrder(Long targetFamilyId, Long currentFamilyId) {
+        if (currentFamilyId == null || currentFamilyId.equals(targetFamilyId)) {
+            Family target = lockTarget(targetFamilyId);
+            return new LockedFamilies(target, currentFamilyId == null ? null : target);
+        }
+
+        if (currentFamilyId < targetFamilyId) {
+            Family current = familyRepository.findAliveByIdForUpdate(currentFamilyId).orElse(null);
+            return new LockedFamilies(lockTarget(targetFamilyId), current);
+        }
+
+        Family target = lockTarget(targetFamilyId);
+        Family current = familyRepository.findAliveByIdForUpdate(currentFamilyId).orElse(null);
+        return new LockedFamilies(target, current);
+    }
+
+    private Family lockTarget(Long targetFamilyId) {
+        return familyRepository.findAliveByIdForUpdate(targetFamilyId)
+                .orElseThrow(() -> new BusinessException(ErrorCode.INVITE_001));
+    }
 
     /**
      * 명세 2-5 의 "내 현재 상태별 처리" 표.

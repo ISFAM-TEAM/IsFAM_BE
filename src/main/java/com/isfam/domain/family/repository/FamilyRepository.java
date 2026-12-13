@@ -19,14 +19,24 @@ public interface FamilyRepository extends JpaRepository<Family, Long> {
     Optional<Family> findByIdAndDeletedAtIsNull(Long id);
 
     /**
-     * 초대 수락에서 <b>내가 지금 속한 공간</b>을 잠급니다(멤버십 261212, 2-5).
+     * 초대 수락에서 대상 공간과 내 공간을 잠급니다(멤버십 261212, 2-5).
      *
-     * <p>내 FREE 공간을 정리하거나 그 공간에서 빠지는 동안, 다른 요청이 같은 공간에 끼어들지 않게 합니다.
-     * 잠금 순서는 항상 "대상 공간 → 내 공간"입니다.
+     * <p><b>두 공간을 잠글 때는 항상 id 오름차순입니다.</b> 요청마다 "대상 → 내 공간" 순서로 잠그면,
+     * 서로의 초대를 동시에 수락하는 두 사람이 반대 순서로 잠가 교착(데드락)이 납니다.
+     * 순서는 {@code InvitationService.lockInIdOrder} 가 정합니다.
      */
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select f from Family f where f.id = :id and f.deletedAt is null")
     Optional<Family> findAliveByIdForUpdate(@Param("id") Long id);
+
+    /**
+     * 초대 코드 → 공간 id. <b>잠그지 않고, 엔티티도 올리지 않습니다.</b>
+     *
+     * <p>초대 수락은 이 id 로 잠금 순서를 정한 뒤 {@link #findAliveByIdForUpdate} 로 잠급니다.
+     * 엔티티를 먼저 읽어 두면 잠금 조회가 영속성 컨텍스트의 옛 값을 돌려줄 수 있어 id 만 꺼냅니다.
+     */
+    @Query("select f.id from Family f where f.inviteCode = :inviteCode and f.deletedAt is null")
+    Optional<Long> findAliveIdByInviteCode(@Param("inviteCode") String inviteCode);
 
     /**
      * 초대 코드 발급 시 중복 확인용.

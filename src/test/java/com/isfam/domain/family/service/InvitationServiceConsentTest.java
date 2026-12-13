@@ -131,8 +131,7 @@ class InvitationServiceConsentTest {
     /** 유료 공간 소속이라 막히면 아무것도 저장되지 않습니다 (멤버십 261212, 명세 2-5) */
     @Test
     void acceptRejectedForPaidSpaceMemberSavesNothing() {
-        Family family = givenActiveCodeOnly();
-        given(family.getId()).willReturn(FAMILY_ID);
+        givenActiveCodeOnly();
         given(membershipRepository.findByFamilyIdAndUserId(FAMILY_ID, USER_ID)).willReturn(Optional.empty());
 
         FamilyMembership current = FamilyMembership.join(MY_FAMILY_ID, USER_ID, NOW, NOW);
@@ -174,16 +173,17 @@ class InvitationServiceConsentTest {
 
     private Family givenActiveCodeOnly() {
         Family family = mock(Family.class);
+        given(family.getInviteCode()).willReturn(CODE);
         given(family.hasActiveInviteCode(NOW)).willReturn(true);
         given(family.getPlanTier()).willReturn(PlanTier.FAMILY);
-        given(familyRepository.findByInviteCodeForUpdate(CODE)).willReturn(Optional.of(family));
+        given(familyRepository.findAliveIdByInviteCode(CODE)).willReturn(Optional.of(FAMILY_ID));
+        given(familyRepository.findAliveByIdForUpdate(FAMILY_ID)).willReturn(Optional.of(family));
         return family;
     }
 
     /** 코드 유효 · 지금 공간 없음(mock 기본값) · 정원 여유 · 수락 성공까지 */
     private void givenAcceptSucceeds(Optional<FamilyMembership> existing) {
-        Family family = givenActiveCodeOnly();
-        given(family.getId()).willReturn(FAMILY_ID);
+        givenActiveCodeOnly();
         given(membershipRepository.findByFamilyIdAndUserId(FAMILY_ID, USER_ID)).willReturn(existing);
         given(membershipRepository.countByFamilyIdAndStatus(FAMILY_ID, FamilyMembership.Status.ACTIVE))
                 .willReturn(1L);

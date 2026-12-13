@@ -81,7 +81,8 @@ class InvitationServiceAcceptTest {
         // 대상 공간 — Family(4명), 코드 유효
         target = family(TARGET_FAMILY_ID, PlanTier.FAMILY, OTHER_USER_ID);
         target.rotateInviteCode("ABCD2345", NOW.minusSeconds(60), Duration.ofHours(72));
-        given(familyRepository.findByInviteCodeForUpdate(anyString())).willReturn(Optional.of(target));
+        given(familyRepository.findAliveIdByInviteCode(anyString())).willReturn(Optional.of(TARGET_FAMILY_ID));
+        given(familyRepository.findAliveByIdForUpdate(TARGET_FAMILY_ID)).willReturn(Optional.of(target));
         givenActiveCount(TARGET_FAMILY_ID, 1);
 
         given(membershipRepository.findByFamilyIdAndUserId(TARGET_FAMILY_ID, USER_ID))
@@ -203,6 +204,50 @@ class InvitationServiceAcceptTest {
         assertThatThrownBy(() -> service.accept(USER_ID, "ABCD2345"))
                 .isInstanceOfSatisfying(BusinessException.class,
                         e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVITE_002));
+    }
+
+    // ── 잠금 순서 (데드락 방지) ────────────────────────────
+
+    /** 내 공간 id(200)가 대상(100)보다 크면 대상부터 잠급니다 */
+    @Test
+    void locksSmallerIdFirstWhenTargetIsSmaller() {
+        givenCurrent(PlanTier.FREE, true, 1);
+
+        service.accept(USER_ID, "ABCD2345");
+
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(familyRepository);
+        order.verify(familyRepository).findAliveByIdForUpdate(TARGET_FAMILY_ID);
+        order.verify(familyRepository).findAliveByIdForUpdate(MY_FAMILY_ID);
+    }
+
+    /** 내 공간 id 가 더 작으면 내 공간부터 — 서로의 초대를 동시에 수락해도 같은 순서로 잠급니다 */
+    @Test
+    void locksSmallerIdFirstWhenMineIsSmaller() {
+        Long smallerId = 50L;
+        Family mine = family(smallerId, PlanTier.FREE, USER_ID);
+        FamilyMembership current = FamilyMembership.createOwner(smallerId, USER_ID, NOW, NOW);
+        given(membershipRepository.findByUserIdAndStatus(USER_ID, FamilyMembership.Status.ACTIVE))
+                .willReturn(Optional.of(current));
+        given(familyRepository.findAliveByIdForUpdate(smallerId)).willReturn(Optional.of(mine));
+        givenActiveCount(smallerId, 1);
+
+        service.accept(USER_ID, "ABCD2345");
+
+        org.mockito.InOrder order = org.mockito.Mockito.inOrder(familyRepository);
+        order.verify(familyRepository).findAliveByIdForUpdate(smallerId);
+        order.verify(familyRepository).findAliveByIdForUpdate(TARGET_FAMILY_ID);
+    }
+
+    /** 잠그기 전에 코드가 회전됐으면 잠근 뒤 값으로 다시 확인해 INVITE_001 */
+    @Test
+    void rotatedCodeAfterLookupIsRejected() {
+        target.rotateInviteCode("ZZZZ9999", NOW.minusSeconds(1), Duration.ofHours(72));
+        givenCurrent(PlanTier.FREE, true, 1);
+
+        assertThatThrownBy(() -> service.accept(USER_ID, "ABCD2345"))
+                .isInstanceOfSatisfying(BusinessException.class,
+                        e -> assertThat(e.getErrorCode()).isEqualTo(ErrorCode.INVITE_001));
+        verify(spaceCloser, never()).close(any(), any(), any());
     }
 
     // ── 내부 ──────────────────────────────────────────────
