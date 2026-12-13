@@ -46,8 +46,6 @@ import java.util.stream.Collectors;
  * <ol>
  *   <li>{@code status = ACTIVE}</li>
  *   <li>{@code voice_sharing_consented_at != null} — 제3자 제공 동의(법 제23조).
- *       {@code POST /family} 로 공간을 만든 owner 는 이 값이 null 일 수 있습니다
- *       ({@code FamilyMembership.voiceSharingConsentedAt} 주석 참고).
  *       동의 없이 임베딩을 내보내면 그 순간이 위법입니다</li>
  *   <li>{@code voiceprints} row 존재</li>
  * </ol>
@@ -57,6 +55,10 @@ import java.util.stream.Collectors;
  * 동의 게이팅(위 ②)은 잘 되어 있었는데 <b>동의대로 실행했다는 증거</b>가 없었습니다(S2-c).
  * 제공 사실을 증명할 수도 부인할 수도 없는 상태였고, 그 구멍에서 열람권(제35조)과
  * 유출 통지(제34조)가 함께 막혀 있었습니다.
+ *
+ * <p><b>멤버십 261212 — 응답에 {@code family_id} 가 붙습니다(명세 8-1).</b> 나가기·강퇴되면 그 자리에서
+ * FREE 공간이 생겨 떠난 사람 폰이 더 이상 404(FAMILY_002)를 받지 않습니다. 새 공간에는 이력이 없어
+ * removed_user_ids 도 비어 있으므로, 앱은 family_id 가 바뀐 걸 보고 로컬 임베딩을 전량 지웁니다.
  */
 @Slf4j
 @Service
@@ -167,7 +169,7 @@ public class EmbeddingSyncService {
         }
 
         // ── 나간 사람 ───────────────────────────────────────
-        // since 가 없으면(최초·재설치) 전 이력을 내려보냅니다. 정원이 8명이라 크기가 뻔하고,
+        // since 가 없으면(최초·재설치) 전 이력을 내려보냅니다. 정원이 작아 크기가 뻔하고,
         // 재설치 직전 로컬에 남아 있던 잔여 데이터를 앱이 확실히 정리할 수 있습니다.
         all.stream()
                 .filter(item -> !item.isActive())
@@ -199,7 +201,7 @@ public class EmbeddingSyncService {
                 members.size(), removed.size(), userId, familyId, since);
 
         return new EmbeddingSyncDto.EmbeddingsResponse(
-                modelVersion, syncedAt, members, List.copyOf(removed));
+                familyId, modelVersion, syncedAt, members, List.copyOf(removed));
     }
 
     // ── 내부 ────────────────────────────────────────────────

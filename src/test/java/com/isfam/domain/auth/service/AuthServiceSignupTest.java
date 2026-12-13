@@ -11,11 +11,14 @@ import com.isfam.domain.auth.repository.RefreshTokenRepository;
 import com.isfam.domain.auth.repository.UserAgreementRepository;
 import com.isfam.domain.auth.repository.UserRepository;
 import com.isfam.domain.device.repository.UserSettingsRepository;
+import com.isfam.domain.family.entity.Family;
+import com.isfam.domain.family.service.FreeSpaceProvisioner;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Captor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.crypto.password.PasswordEncoder;
@@ -31,6 +34,7 @@ import static org.assertj.core.api.Assertions.tuple;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -44,8 +48,9 @@ import static org.mockito.Mockito.verifyNoInteractions;
  *   <li>음성 정보 가족 공유(voice_sharing_agreed) — 필수. 누락·거부 → AUTH_007</li>
  *   <li>가족과 전화번호 공유(phone_sharing_agreed) — 필수. 누락·거부 → AUTH_007</li>
  *   <li>알림 설정 세분화 — 가입 시 user_settings 기본값 행 생성. 거절된 가입은 만들지 않음</li>
+ *   <li>멤버십 261212 — 가입 시 FREE 기본 공간 생성. 동의 저장 뒤. 거절된 가입은 만들지 않음</li>
  * </ul>
- * 완료 기준: <b>가입 1건 → user_agreements 7건 + user_settings 1건</b>.
+ * 완료 기준: <b>가입 1건 → user_agreements 7건 + user_settings 1건 + FREE 공간 1개</b>.
  */
 @ExtendWith(MockitoExtension.class)
 class AuthServiceSignupTest {
@@ -58,6 +63,7 @@ class AuthServiceSignupTest {
     @Mock UserAgreementRepository userAgreementRepository;
     @Mock RefreshTokenRepository refreshTokenRepository;
     @Mock UserSettingsRepository userSettingsRepository;
+    @Mock FreeSpaceProvisioner freeSpaceProvisioner;
     @Mock PhoneVerificationService phoneVerificationService;
     @Mock JwtTokenProvider jwtTokenProvider;
     @Mock PasswordEncoder passwordEncoder;
@@ -69,8 +75,8 @@ class AuthServiceSignupTest {
     @BeforeEach
     void setUp() {
         service = new AuthService(userRepository, userAgreementRepository, refreshTokenRepository,
-                userSettingsRepository, phoneVerificationService, jwtTokenProvider, passwordEncoder,
-                Clock.fixed(NOW, ZoneOffset.UTC));
+                userSettingsRepository, freeSpaceProvisioner, phoneVerificationService,
+                jwtTokenProvider, passwordEncoder, Clock.fixed(NOW, ZoneOffset.UTC));
     }
 
     // ── 저장 ───────────────────────────────────────────────
@@ -113,6 +119,21 @@ class AuthServiceSignupTest {
         service.signup(request(true, true, true, true, true, true, false));
 
         verify(userSettingsRepository).insertDefaultsIfAbsent(USER_ID, NOW);
+    }
+
+    /**
+     * FREE 기본 공간 (멤버십 261212, 명세 2-2). <b>동의 저장 뒤</b>여야 합니다 —
+     * owner 의 음성 공유를 가입 동의로 켜려면 동의 행이 먼저 있어야 합니다.
+     */
+    @Test
+    void signupCreatesFreeSpaceAfterAgreements() {
+        givenSignupSucceeds();
+
+        service.signup(request(true, true, true, true, true, true, false));
+
+        InOrder order = inOrder(userAgreementRepository, freeSpaceProvisioner);
+        order.verify(userAgreementRepository).saveAll(any());
+        order.verify(freeSpaceProvisioner).provision(USER_ID, Family.CreatedReason.SIGNUP, NOW);
     }
 
     // ── 14세 미만 (P-08) ────────────────────────────────────
@@ -187,7 +208,7 @@ class AuthServiceSignupTest {
 
     /**
      * 나이·동의 검사는 번호 인증 토큰 소비보다 먼저입니다 — 체크박스 하나 때문에
-     * 인증번호를 다시 받게 만들지 않습니다. 계정·동의 이력·설정 행도 남지 않아야 합니다.
+     * 인증번호를 다시 받게 만들지 않습니다. 계정·동의 이력·설정 행·공간도 남지 않아야 합니다.
      */
     private void assertRejectedBeforeAnything(AuthDto.SignupRequest request, ErrorCode expected) {
         assertThatThrownBy(() -> service.signup(request))
@@ -195,7 +216,7 @@ class AuthServiceSignupTest {
                 .extracting("errorCode").isEqualTo(expected);
 
         verifyNoInteractions(phoneVerificationService, userAgreementRepository,
-                refreshTokenRepository, userSettingsRepository);
+                refreshTokenRepository, userSettingsRepository, freeSpaceProvisioner);
         verify(userRepository, never()).save(any());
     }
 

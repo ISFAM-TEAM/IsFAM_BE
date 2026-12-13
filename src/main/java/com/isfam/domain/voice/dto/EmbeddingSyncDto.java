@@ -27,6 +27,13 @@ public final class EmbeddingSyncDto {
      */
     @JsonInclude(JsonInclude.Include.ALWAYS)
     public record EmbeddingsResponse(
+            /*
+             * 이 응답의 공간 (멤버십 261212, 명세 8-1). 앱은 로컬에 저장한 값과 다르면
+             * 로컬 임베딩을 전량 지우고 since 없이 다시 받습니다.
+             * 나가자마자 FREE 공간이 생겨 더 이상 404 를 받지 않으므로, 예전 가족 임베딩을 지우는 신호가 이것뿐입니다.
+             */
+            Long familyId,
+
             String embeddingModelVersion,
 
             /*

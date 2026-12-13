@@ -12,8 +12,8 @@ import com.isfam.domain.family.entity.FamilyMemberAlias;
 import com.isfam.domain.family.entity.FamilyMembership;
 import com.isfam.domain.family.repository.FamilyMemberAliasRepository;
 import com.isfam.domain.family.repository.FamilyMembershipRepository;
-import com.isfam.domain.family.repository.FamilyPassphraseRepository;
 import com.isfam.domain.family.repository.FamilyRepository;
+import com.isfam.domain.membership.config.PlanProperties;
 import com.isfam.domain.notification.entity.Notification;
 import com.isfam.domain.notification.service.NotificationService;
 import com.isfam.domain.voice.repository.VoiceprintRepository;
@@ -21,7 +21,6 @@ import com.isfam.infra.push.event.FamilySyncEvent;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -47,6 +46,10 @@ import java.util.stream.Collectors;
  * <p>푸시 자체는 여기서 보내지 않습니다. {@link FamilySyncEvent} 를 발행하면
  * {@code PushDispatcher} 가 <b>커밋 후에</b> 받아 발송합니다 — 롤백된 변경에 대해
  * 푸시가 나가는 걸 막고, FCM 장애로 멤버십 변경이 통째로 롤백되는 것도 막습니다.
+ *
+ * <p><b>멤버십 기능명세 261212 — 공간을 만드는 API 가 없어졌습니다.</b> 가입할 때 서버가 FREE 공간을 만들고,
+ * 나가기·강퇴·유료 공간 삭제로 공간을 잃으면 그 자리에서 다시 만듭니다({@link FreeSpaceProvisioner}).
+ * 그래서 GET /family 는 항상 200 입니다. 앱의 "가족 공간 만들기"는 기존 공간의 이름 변경 + 업그레이드입니다.
  */
 @Slf4j
 @Service
@@ -58,58 +61,21 @@ public class FamilyService {
     private final FamilyRepository familyRepository;
     private final FamilyMembershipRepository membershipRepository;
     private final FamilyMemberAliasRepository aliasRepository;
-    private final FamilyPassphraseRepository passphraseRepository;
     private final UserRepository userRepository;
     private final UserAgreementRepository userAgreementRepository;
     private final VoiceprintRepository voiceprintRepository;
     private final NotificationService notificationService;
     private final ApplicationEventPublisher eventPublisher;
+    private final FamilySpaceCloser spaceCloser;
+    private final FreeSpaceProvisioner freeSpaceProvisioner;
+    private final PlanProperties planProperties;
     private final Clock clock;
-
-    // ── 공간 생성 ───────────────────────────────────────────
-
-    /**
-     * 역할 제한 없이 누구나 만들 수 있고, 생성자에게 owner 멤버십이 자동 부여됩니다.
-     *
-     * <p>이미 다른 공간에 소속돼 있으면 FAMILY_004 입니다. 앱은 여기서
-     * "'○○네 가족'을 나가고 만들까요?" 로 분기합니다.
-     *
-     * <p><b>owner 도 만드는 순간부터 목소리를 공유합니다.</b> 가입 때 받은 음성 공유 동의의
-     * 받는 사람이 "내가 참여하는 가족 공간의 현재 및 향후 구성원"이라, 공간을 만들면 이 공간이
-     * 그 대상이 됩니다. 동의 행이 없으면 null 로 두고 배포하지 않습니다
-     * ({@code EmbeddingSyncService} 게이팅).
-     */
-    @Transactional
-    public FamilyDto.FamilyResponse create(Long userId, String name) {
-        Instant now = clock.instant();
-
-        if (membershipRepository.existsByUserIdAndStatus(userId, ACTIVE)) {
-            throw new BusinessException(ErrorCode.FAMILY_004);
-        }
-
-        Instant voiceSharingConsentedAt = userAgreementRepository
-                .existsByUserIdAndAgreementTypeAndAgreedTrue(userId, UserAgreement.Type.VOICE_SHARING)
-                ? now : null;
-
-        Family family = familyRepository.save(Family.create(name, userId));
-
-        try {
-            membershipRepository.saveAndFlush(FamilyMembership.createOwner(
-                    family.getId(), userId, voiceSharingConsentedAt, now));
-        } catch (DataIntegrityViolationException e) {
-            // 위 검사와 insert 사이에 다른 요청이 끼어든 경우.
-            // 부분 유니크 인덱스(uq_membership_active_user)가 잡아줍니다.
-            throw new BusinessException(ErrorCode.FAMILY_004);
-        }
-
-        return buildFamilyResponse(family, userId);
-    }
 
     // ── 공간 조회 ───────────────────────────────────────────
 
     /**
-     * 소속 공간이 없으면 404 FAMILY_002 입니다.
-     * 앱은 이걸 받아 "공간 만들기 / 초대 코드 입력" 화면으로 분기합니다.
+     * <b>항상 200 입니다</b>(명세 2-9). 모든 사용자가 공간을 가지므로 FAMILY_002(404)는 방어용으로만 남았습니다.
+     * 앱의 "404 → 공간 만들기 / 초대 코드 입력 화면" 분기는 없어집니다.
      */
     @Transactional(readOnly = true)
     public FamilyDto.FamilyResponse getMyFamily(Long userId) {
@@ -144,15 +110,15 @@ public class FamilyService {
     /**
      * owner 전용이고, <b>본인 외 active 멤버가 0명</b>이어야 합니다(FAMILY_007).
      *
-     * <p>전원 추방을 선행 조건으로 강제하는 이유는 owner 가 버튼 하나로 온 가족의 보호를
-     * 끊는 걸 막기 위해서입니다. 그래서 이 시점엔 owner 혼자라 <b>푸시 대상이 없습니다</b> —
-     * 다른 멤버는 각자 추방 시점에 이미 정리됐습니다.
+     * <p><b>FREE 공간은 삭제할 수 없습니다(PLAN_006, 명세 2-6).</b> 지워도 그 자리에서 다시 생겨
+     * "이름·암호 초기화"밖에 되지 않고, 분석 횟수를 리셋하는 통로가 됩니다.
      *
-     * <p>owner 본인 폰은 다음 GET /family/embeddings 에서 404(FAMILY_002)를 받고
-     * 로컬 임베딩을 정리합니다. voiceprints 는 user 소유라 삭제되지 않습니다 —
-     * 새 공간을 만들고 초대만 다시 하면 음성 재등록 없이 복구됩니다.
+     * <p>유료 공간을 지우면 owner 에게 FREE 공간을 다시 만들어 줍니다(명세 2-7). 이 시점엔 owner 혼자라
+     * <b>푸시 대상이 없습니다</b> — 다른 멤버는 각자 추방 시점에 이미 정리됐습니다. owner 본인 폰은 다음
+     * GET /family/embeddings 에서 family_id 가 바뀐 걸 보고 로컬 임베딩을 정리합니다(명세 8-1).
      *
-     * <p>공간의 별명·우리 집 암호도 함께 물리 삭제합니다.
+     * <p>[6단계] 결제가 붙으면 여기서 <b>구독 해지 API 를 먼저 부르고, 성공해야</b> 삭제합니다(명세 4-1).
+     * 지금은 유료 공간이 개발용 API 로만 생기므로 해지할 구독이 없습니다.
      */
     @Transactional
     public void delete(Long userId) {
@@ -163,20 +129,19 @@ public class FamilyService {
 
         Family family = findAliveFamily(myMembership.getFamilyId());
 
+        if (family.isFree()) {
+            throw new BusinessException(ErrorCode.PLAN_006);
+        }
+
         long activeCount = membershipRepository.countByFamilyIdAndStatus(family.getId(), ACTIVE);
         if (activeCount > 1) {
             throw new BusinessException(ErrorCode.FAMILY_007);
         }
 
-        family.softDelete(now);
-        myMembership.remove();
+        // 공간·owner 멤버십·별명·우리 집 암호 정리. 이 호출로 영속성 컨텍스트가 비워집니다
+        spaceCloser.close(family, myMembership, now);
 
-        // 공간이 사라지면 그 안의 별명도 근거를 잃습니다.
-        // flushAutomatically 로 위 두 변경이 먼저 반영된 뒤 삭제됩니다.
-        aliasRepository.deleteAllByFamilyId(family.getId());
-
-        // 우리 집 암호도 공간과 함께 근거를 잃습니다
-        passphraseRepository.deleteAllByFamilyId(family.getId());
+        freeSpaceProvisioner.provision(userId, Family.CreatedReason.PAID_SPACE_DELETED, now);
     }
 
     // ── 나가기 / 내보내기 ───────────────────────────────────
@@ -187,8 +152,12 @@ public class FamilyService {
      * <p><b>row 는 지우지 않습니다.</b> 남은 멤버에게 removed_user_ids 로 알려야 하므로
      * "예전에 멤버였다"는 사실이 남아 있어야 합니다.
      *
-     * <p>owner 는 개별 탈퇴가 불가능합니다(FAMILY_005). 전원 내보낸 뒤 DELETE /family 로
-     * 공간을 삭제하는 게 owner 가 빠져나가는 유일한 경로입니다.
+     * <p>owner 는 개별 탈퇴가 불가능합니다(FAMILY_005). 위임이 없으므로(명세 2-1) 전원 내보낸 뒤
+     * DELETE /family 로 공간을 삭제하는 게 owner 가 빠져나가는 유일한 경로입니다.
+     *
+     * <p><b>나간·내보내진 사람에게 FREE 공간을 다시 만들어 줍니다</b>(명세 2-4). 잠긴 공간에서도 됩니다.
+     * FREE 공간에서 빠져나온 경우(LEFT_FREE)는 한 주기에 두 번째부터 분석 횟수가 0회입니다 —
+     * 강퇴도 같습니다. 강퇴를 빼면 둘이 서로 강퇴하는 것만으로 10회를 계속 다시 받을 수 있습니다.
      */
     @Transactional
     public void removeMember(Long userId, Long targetUserId) {
@@ -212,6 +181,9 @@ public class FamilyService {
             throw new BusinessException(ErrorCode.FAMILY_003);
         }
 
+        // 아래 별명 삭제가 영속성 컨텍스트를 비우므로 플랜은 지금 읽어 둡니다
+        boolean leavingFreeSpace = findAliveFamily(familyId).isFree();
+
         // ── 상태를 바꾸기 전에 푸시 대상을 먼저 모읍니다 (Phase 5) ──
         // 바꾼 뒤에 조회하면 나간 사람이 목록에서 빠져, 그 폰에 남의 임베딩이 그대로 남습니다.
         Set<Long> syncTargets = collectSyncTargets(familyId);
@@ -226,8 +198,15 @@ public class FamilyService {
         // 같은 공간 멤버가 아니게 되는 순간 보유 근거가 사라집니다. 양방향입니다 —
         // 그 사람이 붙인 별명도, 그 사람에게 붙은 별명도 함께 지웁니다.
         // membership row 와 달리 여기는 남길 이유가 없습니다(removed_user_ids 와 무관).
-        // 이 호출로 영속성 컨텍스트가 비워지므로 아래에서 target·myMembership 을 다시 만지지 않습니다.
+        // 이 호출이 위 상태 변경을 먼저 flush 하고(아래 FREE 공간 생성의 전제), 영속성 컨텍스트를 비웁니다.
+        // 그래서 아래에서 target·myMembership 을 다시 만지지 않습니다.
         aliasRepository.deleteAllByFamilyIdAndUserId(familyId, targetUserId);
+
+        // ── FREE 공간 재생성 (명세 2-4) ─────────────────────
+        // 탈퇴 경로(WithdrawalService)에서는 부르지 않습니다 — 여기서만 명시적으로 부릅니다.
+        freeSpaceProvisioner.provision(targetUserId,
+                leavingFreeSpace ? Family.CreatedReason.LEFT_FREE : Family.CreatedReason.LEFT_PAID,
+                now);
 
         // ── 알림함 ──────────────────────────────────────────
         // 대상은 "남은 멤버"입니다. 나간 본인은 자기가 나간 걸 알고, 내보낸 owner 도
@@ -244,13 +223,13 @@ public class FamilyService {
                 notificationService.create(Notification.memberLeft(memberId, targetName)));
 
         // ── 동기화 푸시 ─────────────────────────────────────
-        // syncTargets 에는 방금 나간/강퇴된 사람이 포함돼 있습니다. 그 폰도 깨워서
-        // GET /family/embeddings 에서 404(FAMILY_002)를 받고 로컬 임베딩을 지워야 합니다.
+        // syncTargets 에는 방금 나간/강퇴된 사람이 포함돼 있습니다. 그 폰도 깨워야 합니다 —
+        // GET /family/embeddings 의 family_id 가 새 FREE 공간으로 바뀐 걸 보고 로컬 임베딩을 전량 지웁니다(명세 8-1).
         eventPublisher.publishEvent(new FamilySyncEvent(
                 syncTargets, FamilySyncEvent.Reason.MEMBER_REMOVED, familyId, now));
 
-        log.debug("가족 구성 변경 — 동기화 대상 {}건, 알림 {}건 (familyId={})",
-                syncTargets.size(), notifyTargets.size(), familyId);
+        log.debug("가족 구성 변경 — 동기화 대상 {}건, 알림 {}건 (familyId={}, FREE 공간에서 나감={})",
+                syncTargets.size(), notifyTargets.size(), familyId, leavingFreeSpace);
     }
 
     // ── 멤버 별명 ───────────────────────────────────────────
@@ -357,7 +336,7 @@ public class FamilyService {
 
     /**
      * members[] 조립. 쿼리는 멤버십·유저·보이스프린트·별명·번호 공유 동의 <b>5번으로 고정</b>입니다.
-     * 멤버마다 조회하면 8명짜리 공간에서 30번 넘게 나갑니다.
+     * 멤버마다 조회하면 정원이 큰 공간에서 30번 넘게 나갑니다.
      *
      * <p>별명 조회에 {@code myUserId} 가 viewer 로 들어가는 게 이 메서드의 핵심 제약입니다.
      * 이 조건이 빠지면 예외 하나 없이 전원의 별명이 응답에 실립니다 —
@@ -366,10 +345,14 @@ public class FamilyService {
      * <p><b>전화번호는 PHONE_SHARING 에 동의한 멤버만</b> 채웁니다. 동의 확인 없이
      * {@code user.getPhoneNumber()} 를 그대로 실으면 동의 없는 제3자 제공이 됩니다(법 제17조).
      * 이 조건도 테스트로 고정해 두었습니다(FamilyServicePhoneNumberTest).
+     *
+     * <p>플랜 요약(plan_tier · max_members · locked)은 멤버십 261212 에서 붙었습니다(명세 8-2).
      */
     private FamilyDto.FamilyResponse buildFamilyResponse(Family family, Long myUserId) {
         List<FamilyMembership> memberships =
                 membershipRepository.findByFamilyIdAndStatusOrderByJoinedAtAsc(family.getId(), ACTIVE);
+
+        int maxMembers = planProperties.maxMembers(family.getPlanTier());
 
         List<Long> userIds = memberships.stream().map(FamilyMembership::getUserId).toList();
 
@@ -377,7 +360,8 @@ public class FamilyService {
         // 정상 흐름에선 최소 본인 1명이라 비지 않지만, 조립부가 조용히 터지면 원인 찾기가 어렵습니다.
         if (userIds.isEmpty()) {
             return new FamilyDto.FamilyResponse(
-                    family.getId(), family.getName(), null, List.of(), family.getCreatedAt());
+                    family.getId(), family.getName(), null, List.of(),
+                    family.getPlanTier(), maxMembers, family.isLocked(), family.getCreatedAt());
         }
 
         Map<Long, User> users = userRepository.findAllById(userIds).stream()
@@ -418,6 +402,7 @@ public class FamilyService {
                 .orElse(null);
 
         return new FamilyDto.FamilyResponse(
-                family.getId(), family.getName(), myRole, members, family.getCreatedAt());
+                family.getId(), family.getName(), myRole, members,
+                family.getPlanTier(), maxMembers, family.isLocked(), family.getCreatedAt());
     }
 }

@@ -13,9 +13,12 @@ import com.isfam.domain.auth.repository.RefreshTokenRepository;
 import com.isfam.domain.auth.repository.UserRepository;
 import com.isfam.domain.device.repository.DeviceRepository;
 import com.isfam.domain.device.repository.UserSettingsRepository;
+import com.isfam.domain.family.entity.Family;
 import com.isfam.domain.family.entity.FamilyMembership;
 import com.isfam.domain.family.repository.FamilyMemberAliasRepository;
 import com.isfam.domain.family.repository.FamilyMembershipRepository;
+import com.isfam.domain.family.repository.FamilyRepository;
+import com.isfam.domain.family.service.FamilySpaceCloser;
 import com.isfam.domain.notification.repository.DangerShareRepository;
 import com.isfam.domain.notification.repository.NotificationRepository;
 import com.isfam.domain.retention.repository.RetiredAccessLogRepository;
@@ -75,6 +78,16 @@ import java.util.Set;
  * </ul>
  * 둘 다 없으면 탈퇴 후 남는 증거가 "row 가 없다"뿐인데, 그건 <b>처음부터 없었던 것과
  * 구분되지 않습니다.</b> 법 제39조가 고의·과실을 추정하므로, 증명 책임은 우리에게 있습니다.
+ *
+ * <p><b>멤버십 기능명세 261212 — 가족 공간에 속한 상태에서는 탈퇴할 수 없습니다(명세 4-2).</b>
+ * <ul>
+ *   <li>FREE 공간에 혼자(owner) → 그 공간을 함께 정리하고 탈퇴합니다. 모든 사용자가 항상 공간을 가지므로
+ *       이 예외가 없으면 아무도 탈퇴할 수 없습니다</li>
+ *   <li>그 외(FREE 멤버, 멤버가 있는 FREE owner, 유료 공간 소속) → FAMILY_009 "가족 공간을 먼저 나가주세요".
+ *       나가면 FREE 공간이 생기고, 그 상태에서 다시 탈퇴하면 위 첫 번째 경우가 됩니다</li>
+ * </ul>
+ * <b>이 경로에서는 FREE 공간을 다시 만들지 않습니다.</b> 재생성은 FreeSpaceProvisioner 를 명시적으로
+ * 부르는 곳에서만 일어납니다.
  */
 @Slf4j
 @Service
@@ -100,6 +113,8 @@ public class WithdrawalService {
     private final DataDeletionLogger dataDeletionLogger;
     private final PasswordEncoder passwordEncoder;
     private final ApplicationEventPublisher eventPublisher;
+    private final FamilyRepository familyRepository;
+    private final FamilySpaceCloser spaceCloser;
     private final Clock clock;
 
     /**
@@ -107,7 +122,7 @@ public class WithdrawalService {
      * {@code @Modifying(clearAutomatically = true, flushAutomatically = true)} 은
      * "밀린 변경을 먼저 flush 하고, 삭제 후 컨텍스트를 clear" 합니다. 그래서
      * <ul>
-     *   <li>④에서 바꾼 멤버십 상태는 ⑤의 첫 벌크 삭제가 flush 해 줍니다 — 안전</li>
+     *   <li>④에서 바꾼 공간·멤버십 상태는 공간 정리 안의 벌크 삭제가 flush 해 줍니다 — 안전</li>
      *   <li>①에서 읽은 {@code user} 인스턴스는 ⑤를 지나면 <b>준영속</b>이 됩니다.
      *       그 상태로 {@code withdraw()} 를 호출하면 변경이 DB 에 반영되지 않습니다.
      *       ⑧에서 <b>다시 읽는 이유</b>가 이것입니다</li>
@@ -120,7 +135,7 @@ public class WithdrawalService {
     public void withdraw(Long userId, String rawPassword, String clientIp) {
         Instant startedAt = clock.instant();
 
-        // ── ① 비밀번호 검증 → owner 공간 확인 ──────────────
+        // ── ① 비밀번호 검증 → 공간 확인 ────────────────────
         User user = userRepository.findByIdAndDeletedAtIsNull(userId)
                 .orElseThrow(() -> new BusinessException(ErrorCode.AUTH_009));
 
@@ -133,16 +148,14 @@ public class WithdrawalService {
         Optional<FamilyMembership> membership =
                 membershipRepository.findByUserIdAndStatus(userId, ACTIVE);
 
-        // owner 는 공간을 먼저 정리해야 합니다. 그냥 탈퇴시키면 주인 없는 공간에
-        // 남은 멤버들이 갇힙니다 — 초대 코드를 돌릴 사람도, 공간을 지울 사람도 없습니다.
-        if (membership.isPresent() && membership.get().isOwner()) {
-            throw new BusinessException(ErrorCode.FAMILY_005,
-                    "가족 공간 관리자는 공간을 삭제한 뒤에 탈퇴할 수 있어요");
-        }
+        // 혼자인 FREE 공간 owner 만 통과합니다(명세 4-2). 나머지는 공간을 먼저 나가야 합니다.
+        // 지운 뒤가 아니라 지우기 전에 막아야 합니다 — ③부터는 되돌릴 수 없는 삭제입니다.
+        membership.ifPresent(this::requireWithdrawable);
 
         Long familyId = membership.map(FamilyMembership::getFamilyId).orElse(null);
 
         // ── ② 푸시 대상 수집 (④보다 반드시 먼저) ───────────
+        // 혼자인 공간이라 본인을 빼면 비어 있습니다. 방어용으로 남겨 둡니다.
         Set<Long> syncTargets = collectSyncTargets(familyId, userId);
 
         // 지운 건수를 테이블별로 모읍니다. 순서를 유지하려고 LinkedHashMap 입니다 —
@@ -170,13 +183,17 @@ public class WithdrawalService {
                 VoiceprintAccessLog.Reason.WITHDRAWAL,
                 samples, voiceprints, modelVersion, clientIp, startedAt);
 
-        // ── ④ 멤버십 → left ────────────────────────────────
-        // row 를 지우지 않습니다. 남은 가족 폰에 removed_user_ids 로 알려야 하므로
-        // "예전에 멤버였다"는 사실이 남아 있어야 합니다.
-        // 삭제가 아니라 상태 변경이므로 data_deletion_logs 대상이 아닙니다.
+        // ── ④ 혼자인 FREE 공간 정리 ────────────────────────
+        // 공간 소프트 삭제 · owner 멤버십 removed · 그 공간의 별명·우리 집 암호 물리 삭제(P-34).
+        // 멤버십 row 는 지우지 않습니다 — 이력 보존 규칙은 그대로입니다.
+        // FREE 공간을 다시 만들지 않습니다(명세 2-4).
         // (③에서 컨텍스트가 clear 됐으므로 ①에서 읽은 membership 은 준영속입니다 — 다시 읽습니다)
         membershipRepository.findByUserIdAndStatus(userId, ACTIVE)
-                .ifPresent(FamilyMembership::leave);
+                .ifPresent(owner -> familyRepository.findByIdAndDeletedAtIsNull(owner.getFamilyId())
+                        .ifPresentOrElse(
+                                family -> spaceCloser.close(family, owner, startedAt),
+                                // 공간 행이 이미 없는데 멤버십만 남은 비정상 상태 — 멤버십만 정리합니다
+                                owner::remove));
 
         // ── ⑤ 이용 기록 삭제 ───────────────────────────────
         // danger_shares 를 voice_analyses 보다 먼저 지웁니다 — analysis_id 로 분석을 가리킵니다.
@@ -252,7 +269,6 @@ public class WithdrawalService {
         // ── ⑨ 커밋 후 동기화 푸시 ──────────────────────────
         // PushDispatcher 가 AFTER_COMMIT 에서 받습니다. 롤백된 탈퇴에 대해 푸시가
         // 나가는 걸 막고, FCM 장애로 탈퇴가 통째로 롤백되는 것도 막습니다.
-        // 이게 빠지면 탈퇴해도 남의 폰에 내 생체정보가 최대 6시간 남습니다.
         if (!syncTargets.isEmpty()) {
             eventPublisher.publishEvent(new FamilySyncEvent(
                     syncTargets, FamilySyncEvent.Reason.MEMBER_REMOVED, familyId, startedAt));
@@ -267,11 +283,32 @@ public class WithdrawalService {
     // ── 내부 ────────────────────────────────────────────────
 
     /**
+     * 탈퇴할 수 있는 공간 상태인지 (명세 4-2). 혼자인 FREE 공간 owner 만 통과합니다.
+     *
+     * <p>멤버(FREE·유료 모두)를 자동으로 내보내며 탈퇴시키지 않는 이유 — 나가면 FREE 공간이 생겨야 하는데
+     * 탈퇴 중에 공간을 만들 수는 없고, 유료 공간 owner 는 구독 해지가 함께 처리돼야 합니다(6단계).
+     * 앱은 FAMILY_009 를 받으면 "가족 공간 나가기"로 안내합니다.
+     */
+    private void requireWithdrawable(FamilyMembership membership) {
+        if (!membership.isOwner()) {
+            throw new BusinessException(ErrorCode.FAMILY_009);
+        }
+
+        Optional<Family> family = familyRepository.findByIdAndDeletedAtIsNull(membership.getFamilyId());
+        if (family.isEmpty()) {
+            return; // 공간 행이 없으면 정리할 것도 없습니다 — ④에서 멤버십만 정리
+        }
+
+        boolean soloFree = family.get().isFree()
+                && membershipRepository.countByFamilyIdAndStatus(family.get().getId(), ACTIVE) <= 1;
+        if (!soloFree) {
+            throw new BusinessException(ErrorCode.FAMILY_009);
+        }
+    }
+
+    /**
      * 탈퇴 사실을 알려야 할 가족. <b>본인은 뺍니다</b> — ⑥에서 단말이 지워져
      * 받을 폰이 없습니다.
-     *
-     * <p>소속 공간이 없으면 빈 집합입니다. 그때는 내 임베딩이 남의 폰에 있을 수 없어
-     * 회수할 대상도 없습니다.
      */
     private Set<Long> collectSyncTargets(Long familyId, Long userId) {
         if (familyId == null) {

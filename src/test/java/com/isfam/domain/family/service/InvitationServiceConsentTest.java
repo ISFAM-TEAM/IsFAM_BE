@@ -8,8 +8,11 @@ import com.isfam.domain.auth.repository.UserAgreementRepository;
 import com.isfam.domain.auth.repository.UserRepository;
 import com.isfam.domain.family.entity.Family;
 import com.isfam.domain.family.entity.FamilyMembership;
+import com.isfam.domain.family.repository.FamilyMemberAliasRepository;
 import com.isfam.domain.family.repository.FamilyMembershipRepository;
 import com.isfam.domain.family.repository.FamilyRepository;
+import com.isfam.domain.membership.config.PlanProperties;
+import com.isfam.domain.membership.entity.PlanTier;
 import com.isfam.domain.notification.service.NotificationService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -40,6 +43,9 @@ import static org.mockito.Mockito.verifyNoInteractions;
  *
  * <p>음성 공유 동의는 <b>가입 때</b> 받습니다(user_agreements.VOICE_SHARING). 초대 수락은 그 동의로
  * 게이팅 값(voice_sharing_consented_at)을 채우기만 하고, 동의를 다시 받거나 이력 행을 남기지 않습니다.
+ *
+ * <p>멤버십 261212 — 수락하는 사람의 현재 공간 처리는 {@code InvitationServiceAcceptTest} 가 봅니다.
+ * 여기서는 현재 공간이 없는 경우(mock 기본값)로 음성 공유만 확인합니다.
  */
 @ExtendWith(MockitoExtension.class)
 class InvitationServiceConsentTest {
@@ -47,6 +53,7 @@ class InvitationServiceConsentTest {
     private static final Instant NOW = Instant.parse("2026-10-30T00:00:00Z");
     private static final Long USER_ID = 7L;
     private static final Long FAMILY_ID = 1L;
+    private static final Long MY_FAMILY_ID = 2L;
     private static final String CODE = "AB12CD";
 
     @Mock FamilyRepository familyRepository;
@@ -56,6 +63,8 @@ class InvitationServiceConsentTest {
     @Mock InviteCodeGenerator inviteCodeGenerator;
     @Mock NotificationService notificationService;
     @Mock ApplicationEventPublisher eventPublisher;
+    @Mock FamilyMemberAliasRepository aliasRepository;
+    @Mock FamilySpaceCloser spaceCloser;
 
     private InvitationService service;
 
@@ -63,6 +72,7 @@ class InvitationServiceConsentTest {
     void setUp() {
         service = new InvitationService(familyRepository, membershipRepository, userRepository,
                 userAgreementRepository, inviteCodeGenerator, notificationService, eventPublisher,
+                aliasRepository, spaceCloser, new PlanProperties(null, null, null, null),
                 Clock.fixed(NOW, ZoneOffset.UTC));
         ReflectionTestUtils.setField(service, "codeTtlHours", 72L);
         ReflectionTestUtils.setField(service, "linkFormat", "https://isfam.app/i/%s");
@@ -118,14 +128,18 @@ class InvitationServiceConsentTest {
         assertThat(membership.getVoiceSharingConsentedAt()).isNull();
     }
 
-    /** 멤버십 검사에서 실패하면 아무것도 저장되지 않습니다 */
+    /** 유료 공간 소속이라 막히면 아무것도 저장되지 않습니다 (멤버십 261212, 명세 2-5) */
     @Test
-    void acceptRejectedForOtherFamilySavesNothing() {
-        Family family = givenActiveCodeOnly();
-        given(family.getId()).willReturn(FAMILY_ID);
+    void acceptRejectedForPaidSpaceMemberSavesNothing() {
+        givenActiveCodeOnly();
         given(membershipRepository.findByFamilyIdAndUserId(FAMILY_ID, USER_ID)).willReturn(Optional.empty());
-        given(membershipRepository.existsByUserIdAndStatus(USER_ID, FamilyMembership.Status.ACTIVE))
-                .willReturn(true);
+
+        FamilyMembership current = FamilyMembership.join(MY_FAMILY_ID, USER_ID, NOW, NOW);
+        Family paid = mock(Family.class);
+        given(paid.isPaid()).willReturn(true);
+        given(membershipRepository.findByUserIdAndStatus(USER_ID, FamilyMembership.Status.ACTIVE))
+                .willReturn(Optional.of(current));
+        given(familyRepository.findAliveByIdForUpdate(MY_FAMILY_ID)).willReturn(Optional.of(paid));
 
         assertThatThrownBy(() -> service.accept(USER_ID, CODE))
                 .isInstanceOf(BusinessException.class)
@@ -159,19 +173,18 @@ class InvitationServiceConsentTest {
 
     private Family givenActiveCodeOnly() {
         Family family = mock(Family.class);
+        given(family.getInviteCode()).willReturn(CODE);
         given(family.hasActiveInviteCode(NOW)).willReturn(true);
-        given(familyRepository.findByInviteCodeForUpdate(CODE)).willReturn(Optional.of(family));
+        given(family.getPlanTier()).willReturn(PlanTier.FAMILY);
+        given(familyRepository.findAliveIdByInviteCode(CODE)).willReturn(Optional.of(FAMILY_ID));
+        given(familyRepository.findAliveByIdForUpdate(FAMILY_ID)).willReturn(Optional.of(family));
         return family;
     }
 
-    /** 코드 유효 · 다른 공간 소속 아님 · 정원 여유 · 수락 성공까지 */
+    /** 코드 유효 · 지금 공간 없음(mock 기본값) · 정원 여유 · 수락 성공까지 */
     private void givenAcceptSucceeds(Optional<FamilyMembership> existing) {
-        Family family = givenActiveCodeOnly();
-        given(family.getId()).willReturn(FAMILY_ID);
-        given(family.getMaxMembers()).willReturn(Family.DEFAULT_MAX_MEMBERS);
+        givenActiveCodeOnly();
         given(membershipRepository.findByFamilyIdAndUserId(FAMILY_ID, USER_ID)).willReturn(existing);
-        given(membershipRepository.existsByUserIdAndStatus(USER_ID, FamilyMembership.Status.ACTIVE))
-                .willReturn(false);
         given(membershipRepository.countByFamilyIdAndStatus(FAMILY_ID, FamilyMembership.Status.ACTIVE))
                 .willReturn(1L);
         given(membershipRepository.saveAndFlush(any(FamilyMembership.class)))
@@ -187,8 +200,9 @@ class InvitationServiceConsentTest {
     private void givenIssuable(FamilyMembership owner) {
         given(membershipRepository.findByUserIdAndStatus(USER_ID, FamilyMembership.Status.ACTIVE))
                 .willReturn(Optional.of(owner));
-        given(familyRepository.findByIdAndDeletedAtIsNull(FAMILY_ID))
-                .willReturn(Optional.of(mock(Family.class)));
+        Family family = mock(Family.class);
+        given(family.getPlanTier()).willReturn(PlanTier.FREE);
+        given(familyRepository.findByIdAndDeletedAtIsNull(FAMILY_ID)).willReturn(Optional.of(family));
         given(inviteCodeGenerator.generate()).willReturn(CODE);
     }
 
