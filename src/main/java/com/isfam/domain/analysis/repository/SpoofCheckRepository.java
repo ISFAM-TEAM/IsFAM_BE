@@ -28,15 +28,6 @@ public interface SpoofCheckRepository extends JpaRepository<SpoofCheck, Long> {
     List<SpoofCheck> findByIdIn(Collection<Long> ids);
 
     /**
-     * 같은 통화에 이미 센 판별이 있는지 — 통화 1건 = 분석 1회 (멤버십 261212, 명세 5-2).
-     *
-     * <p>{@code AnalysisQuotaService.consume} 이 부릅니다. 지금 판별보다 앞선 id 만 봅니다.
-     * {@code idx_spoof_checks_call_event} 인덱스를 탑니다.
-     */
-    boolean existsByCallEventIdAndIdLessThanAndAnalysisStatusIn(
-            Long callEventId, Long id, Collection<SpoofCheck.AnalysisStatus> statuses);
-
-    /**
      * 파기 누락 전체 건수 — <b>우리 서버(tmpfs)</b>.
      *
      * <p>감시({@code PurgeMonitor})는 이 메서드가 아니라 아래 기간 버전을 씁니다.

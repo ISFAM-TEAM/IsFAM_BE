@@ -2,8 +2,6 @@ package com.isfam.domain.membership.service;
 
 import com.isfam.common.error.BusinessException;
 import com.isfam.common.error.ErrorCode;
-import com.isfam.domain.analysis.entity.SpoofCheck;
-import com.isfam.domain.analysis.repository.SpoofCheckRepository;
 import com.isfam.domain.auth.entity.User;
 import com.isfam.domain.auth.repository.UserRepository;
 import com.isfam.domain.family.entity.Family;
@@ -21,8 +19,6 @@ import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Clock;
 import java.time.Instant;
-import java.util.EnumSet;
-import java.util.Set;
 
 /**
  * 공간 단위 분석 횟수 (멤버십 기능명세 261212, 5장).
@@ -47,19 +43,12 @@ import java.util.Set;
 @RequiredArgsConstructor
 public class AnalysisQuotaService {
 
-    /** 판별 성공으로 치는 상태 (명세 5-2 구현 규칙). REJECTED · FAILED 는 세지 않습니다 */
-    static final Set<SpoofCheck.AnalysisStatus> COUNTED_STATUSES = EnumSet.of(
-            SpoofCheck.AnalysisStatus.COMPLETE,
-            SpoofCheck.AnalysisStatus.ADDITIONAL_CONFIRMATION,
-            SpoofCheck.AnalysisStatus.MORE_VOICE_REQUIRED);
-
     private static final FamilyMembership.Status ACTIVE = FamilyMembership.Status.ACTIVE;
 
     private final FamilyMembershipRepository membershipRepository;
     private final FamilyRepository familyRepository;
     private final UserRepository userRepository;
     private final AnalysisUsageRepository usageRepository;
-    private final SpoofCheckRepository spoofCheckRepository;
     private final PlanProperties planProperties;
     private final Clock clock;
 
@@ -93,18 +82,21 @@ public class AnalysisQuotaService {
      * <p><b>자체 트랜잭션입니다.</b> {@code SpoofCheckService.check} 에는 트랜잭션이 없고(FastAPI 왕복을
      * DB 트랜잭션 밖에 두려는 의도), 이 차감은 spoof_check 저장이 끝난 뒤 따로 커밋됩니다.
      *
-     * <p>같은 통화에 이미 센 판별이 있으면 건너뜁니다(통화 1건 = 1회). 더 앞선 id 만 보므로 같은 통화의
-     * 두 요청이 동시에 성공하면 둘 다 셀 수 있는데, 앱이 같은 통화를 동시에 두 번 올리는 경우는 없습니다.
+     * <p><b>통화 1건 = 1회를 원자적으로 지킵니다.</b> 먼저 그 통화에 "반영됨" 표시를 하고, 처음 표시한 요청만
+     * 차감합니다. 표시와 차감이 같은 트랜잭션이라, 차감이 실패하면 표시도 롤백돼 다음 판별이 다시 셀 수 있습니다.
+     *
+     * <p>같은 공간의 두 사람이 서로 통화한 경우는 각자의 통화 기록이 따로라 2회입니다 — 서버는 상대방 번호를
+     * 저장하지 않아(legal-compliance 3장) 두 기록이 같은 통화인지 알 수 없습니다.
      */
     @Transactional
     public void consume(Long userId, Long spoofCheckId, Long callEventId) {
-        if (spoofCheckRepository.existsByCallEventIdAndIdLessThanAndAnalysisStatusIn(
-                callEventId, spoofCheckId, COUNTED_STATUSES)) {
+        Instant now = clock.instant();
+
+        if (usageRepository.markCallEventCounted(callEventId, now) == 0) {
             log.debug("같은 통화의 판별이 이미 반영됨 — callEventId={}, spoofCheckId={}", callEventId, spoofCheckId);
             return;
         }
 
-        Instant now = clock.instant();
         Family family = currentFamily(userId);
         UsagePeriod period = periodOf(family, now);
         int limit = planProperties.monthlyQuota(family.getPlanTier());

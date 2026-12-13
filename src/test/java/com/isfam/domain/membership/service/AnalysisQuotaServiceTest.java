@@ -2,7 +2,6 @@ package com.isfam.domain.membership.service;
 
 import com.isfam.common.error.BusinessException;
 import com.isfam.common.error.ErrorCode;
-import com.isfam.domain.analysis.repository.SpoofCheckRepository;
 import com.isfam.domain.auth.entity.User;
 import com.isfam.domain.auth.repository.UserRepository;
 import com.isfam.domain.family.entity.Family;
@@ -53,7 +52,6 @@ class AnalysisQuotaServiceTest {
     @Mock FamilyRepository familyRepository;
     @Mock UserRepository userRepository;
     @Mock AnalysisUsageRepository usageRepository;
-    @Mock SpoofCheckRepository spoofCheckRepository;
 
     private AnalysisQuotaService service;
     private Family family;
@@ -62,7 +60,7 @@ class AnalysisQuotaServiceTest {
     @BeforeEach
     void setUp() {
         service = new AnalysisQuotaService(membershipRepository, familyRepository, userRepository,
-                usageRepository, spoofCheckRepository, new PlanProperties(null, null, null, null),
+                usageRepository, new PlanProperties(null, null, null, null),
                 Clock.fixed(NOW, ZoneOffset.UTC));
 
         family = Family.createDefault("가족", USER_ID, Family.CreatedReason.SIGNUP);
@@ -119,8 +117,7 @@ class AnalysisQuotaServiceTest {
 
     @Test
     void consumeIncrementsWithinLimit() {
-        given(spoofCheckRepository.existsByCallEventIdAndIdLessThanAndAnalysisStatusIn(
-                eq(5L), eq(50L), any())).willReturn(false);
+        given(usageRepository.markCallEventCounted(5L, NOW)).willReturn(1);
 
         service.consume(USER_ID, 50L, 5L);
 
@@ -128,11 +125,13 @@ class AnalysisQuotaServiceTest {
         verify(usageRepository).incrementWithinLimit(FAMILY_ID, period.start(), 10, NOW);
     }
 
-    /** 같은 통화에서 판별이 여러 번 성공해도 1회 (명세 5-2) */
+    /**
+     * 같은 통화에서 판별이 여러 번 성공해도 1회 (명세 5-2).
+     * 이미 표시된 통화면 UPDATE 가 0 을 돌려주고, 차감하지 않습니다 — 동시 요청도 DB 행 잠금으로 직렬화됩니다.
+     */
     @Test
     void sameCallCountsOnce() {
-        given(spoofCheckRepository.existsByCallEventIdAndIdLessThanAndAnalysisStatusIn(
-                eq(5L), eq(51L), any())).willReturn(true);
+        given(usageRepository.markCallEventCounted(5L, NOW)).willReturn(0);
 
         service.consume(USER_ID, 51L, 5L);
 
