@@ -33,14 +33,17 @@ public enum ErrorCode {
     FAMILY_002(HttpStatus.NOT_FOUND, "소속된 가족 공간이 없어요"),
     FAMILY_003(HttpStatus.FORBIDDEN, "가족 공간 관리자만 할 수 있어요"),
     FAMILY_004(HttpStatus.CONFLICT, "이미 다른 가족 공간에 참여하고 있어요"),
-    FAMILY_005(HttpStatus.CONFLICT, "관리자는 공간을 삭제한 뒤에 나갈 수 있어요"),
+    /** owner 의 나가기. 무료 공간은 삭제할 수 없으므로(PLAN_006) "삭제한 뒤에"로 안내하지 않습니다 */
+    FAMILY_005(HttpStatus.CONFLICT, "관리자는 가족 공간에서 나갈 수 없어요"),
     FAMILY_006(HttpStatus.CONFLICT, "가족 공간 인원이 가득 찼어요"),
     FAMILY_007(HttpStatus.CONFLICT, "남아 있는 구성원이 있어 공간을 삭제할 수 없어요"),
     /** GET /family/passphrase — 아직 정하지 않음. 앱은 owner 면 설정 화면, member 면 "아직 없어요" */
     FAMILY_008(HttpStatus.NOT_FOUND, "아직 우리 집 암호가 없어요"),
     /**
      * 가족 공간에 속한 상태에서 탈퇴 (멤버십 261212, 명세 4-2). 혼자인 FREE 공간 owner 만 바로 탈퇴됩니다.
-     * 앱은 "가족 공간 나가기"로 안내합니다.
+     *
+     * <p>멤버가 있는 owner 에게는 "가족 공간의 구성원을 먼저 내보내 주세요"로 문구를 바꿔 냅니다
+     * (WithdrawalService) — owner 는 나갈 수 없기 때문입니다. 앱은 {@code message} 를 그대로 보여줍니다.
      */
     FAMILY_009(HttpStatus.CONFLICT, "가족 공간을 먼저 나가주세요"),
 
