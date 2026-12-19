@@ -111,20 +111,25 @@ public final class DeviceDto {
     ) {
     }
 
-    // ── 모델 정보 (비인증) ──────────────────────────────────
+    // ── 모델 · 앱 버전 정보 (비인증) ────────────────────────
 
     /**
      * 화자 모델(ECAPA)만 관리합니다. 딥보이스는 서버에서 실행되므로 앱이 받지 않습니다.
      *
      * <p>버전 비교는 <b>앱이</b> 합니다("앱 실행 시 자기 버전과 비교해 불일치하면 업데이트 유도").
      * updateRequired 는 서버가 강제 업데이트를 걸 때 쓰는 전역 플래그입니다.
+     *
+     * <p><b>minAppVersion 은 앱 버전입니다</b>(무료 멤버십 기능명세 261218, 6-4). 안드로이드 versionCode 이고,
+     * 앱은 자기 versionCode 가 이보다 낮으면 업데이트 화면을 띄웁니다. minSupportedVersion(음성 모델 버전)과
+     * 다른 값입니다. updateRequired 는 최신 버전 사용자에게도 걸려서 구버전만 골라낼 수 없습니다.
      */
     @JsonInclude(JsonInclude.Include.ALWAYS)
     public record ModelInfoResponse(
             String latestModelVersion,
             String minSupportedVersion,
             boolean updateRequired,
-            String downloadUrl
+            String downloadUrl,
+            int minAppVersion
     ) {
     }
 }
