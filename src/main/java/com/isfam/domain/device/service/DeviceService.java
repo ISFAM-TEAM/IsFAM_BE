@@ -58,6 +58,15 @@ public class DeviceService {
     @Value("${isfam.model.download-url:}")
     private String modelDownloadUrl;
 
+    /**
+     * 지원하는 최소 <b>앱</b> 버전 (안드로이드 versionCode). 음성 모델 버전과 다른 값입니다.
+     *
+     * <p>기본값 1 이면 아무도 막히지 않습니다. 구버전 앱을 업데이트시켜야 할 때(유료 오픈 등)
+     * 운영 설정의 {@code isfam.app.min-version} 만 올리면 됩니다.
+     */
+    @Value("${isfam.app.min-version:1}")
+    private int minAppVersion;
+
     // ── 단말 등록 ───────────────────────────────────────────
 
     /**
@@ -175,7 +184,7 @@ public class DeviceService {
                 device.getId(), device.getEmbeddingSyncedAt(), device.getLastSyncTrigger());
     }
 
-    // ── 모델 정보 (비인증) ──────────────────────────────────
+    // ── 모델 · 앱 버전 정보 (비인증) ────────────────────────
 
     /**
      * 스플래시에서 부를 수 있는 두 API 중 하나입니다.
@@ -190,7 +199,8 @@ public class DeviceService {
                 modelVersionPolicy.getLatestVersion(),
                 modelVersionPolicy.getMinSupportedVersion(),
                 modelUpdateRequired,
-                StringUtils.hasText(modelDownloadUrl) ? modelDownloadUrl : null);
+                StringUtils.hasText(modelDownloadUrl) ? modelDownloadUrl : null,
+                minAppVersion);
     }
 
     // ── 내부 ────────────────────────────────────────────────

@@ -83,8 +83,10 @@ import java.util.Set;
  * <ul>
  *   <li>FREE 공간에 혼자(owner) → 그 공간을 함께 정리하고 탈퇴합니다. 모든 사용자가 항상 공간을 가지므로
  *       이 예외가 없으면 아무도 탈퇴할 수 없습니다</li>
- *   <li>그 외(FREE 멤버, 멤버가 있는 FREE owner, 유료 공간 소속) → FAMILY_009 "가족 공간을 먼저 나가주세요".
- *       나가면 FREE 공간이 생기고, 그 상태에서 다시 탈퇴하면 위 첫 번째 경우가 됩니다</li>
+ *   <li>멤버 → FAMILY_009 "가족 공간을 먼저 나가주세요". 나가면 FREE 공간이 생기고,
+ *       그 상태에서 다시 탈퇴하면 위 첫 번째 경우가 됩니다</li>
+ *   <li>멤버가 있는 owner → FAMILY_009 "가족 공간의 구성원을 먼저 내보내 주세요". owner 는 나갈 수 없어
+ *       (FAMILY_005) 문구를 나눕니다 (무료 멤버십 기능명세 261218, 5장)</li>
  * </ul>
  * <b>이 경로에서는 FREE 공간을 다시 만들지 않습니다.</b> 재생성은 FreeSpaceProvisioner 를 명시적으로
  * 부르는 곳에서만 일어납니다.
@@ -287,7 +289,10 @@ public class WithdrawalService {
      *
      * <p>멤버(FREE·유료 모두)를 자동으로 내보내며 탈퇴시키지 않는 이유 — 나가면 FREE 공간이 생겨야 하는데
      * 탈퇴 중에 공간을 만들 수는 없고, 유료 공간 owner 는 구독 해지가 함께 처리돼야 합니다(6단계).
-     * 앱은 FAMILY_009 를 받으면 "가족 공간 나가기"로 안내합니다.
+     *
+     * <p><b>owner 와 멤버의 문구가 다릅니다.</b> owner 는 나갈 수 없으므로(FAMILY_005) 멤버가 있으면
+     * "나가주세요" 대신 구성원을 내보내라고 안내합니다. 코드는 둘 다 FAMILY_009 이고,
+     * 앱은 {@code message} 를 그대로 보여줍니다.
      */
     private void requireWithdrawable(FamilyMembership membership) {
         if (!membership.isOwner()) {
@@ -299,9 +304,14 @@ public class WithdrawalService {
             return; // 공간 행이 없으면 정리할 것도 없습니다 — ④에서 멤버십만 정리
         }
 
-        boolean soloFree = family.get().isFree()
-                && membershipRepository.countByFamilyIdAndStatus(family.get().getId(), ACTIVE) <= 1;
-        if (!soloFree) {
+        long activeCount = membershipRepository.countByFamilyIdAndStatus(family.get().getId(), ACTIVE);
+        if (activeCount > 1) {
+            throw new BusinessException(ErrorCode.FAMILY_009,
+                    "가족 공간의 구성원을 먼저 내보내 주세요");
+        }
+
+        // 혼자인 유료 공간 owner — 공간을 정리(구독 해지)한 뒤에 탈퇴합니다
+        if (!family.get().isFree()) {
             throw new BusinessException(ErrorCode.FAMILY_009);
         }
     }
